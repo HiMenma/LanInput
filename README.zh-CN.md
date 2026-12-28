@@ -79,7 +79,7 @@
 ### 安装依赖与构建
 
 ```bash
-cd /Users/menmapro/Documents/GitHub/lan-input-control-tool
+cd LanInput
 export PATH="/opt/homebrew/bin:$(go env GOPATH)/bin:$PATH"
 
 bun install
@@ -163,7 +163,7 @@ tccutil reset ListenEvent app.laninput.sender.dev
 在 macOS 上交叉编译（无需 cgo）：
 
 ```bash
-cd /Users/menmapro/Documents/GitHub/lan-input-control-tool
+cd LanInput
 mkdir -p build/windows
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service

@@ -79,7 +79,7 @@ A cross-platform LAN input control tool. It captures keyboard, mouse, and trackp
 ### Install Dependencies and Build
 
 ```bash
-cd /Users/menmapro/Documents/GitHub/lan-input-control-tool
+cd LanInput
 export PATH="/opt/homebrew/bin:$(go env GOPATH)/bin:$PATH"
 
 bun install
@@ -163,7 +163,7 @@ tccutil reset ListenEvent app.laninput.sender.dev
 Cross-compile on macOS (no cgo required):
 
 ```bash
-cd /Users/menmapro/Documents/GitHub/lan-input-control-tool
+cd LanInput
 mkdir -p build/windows
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
