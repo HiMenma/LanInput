@@ -1,0 +1,783 @@
+//go:build darwin && cgo
+
+// Package capture reads keyboard, mouse and trackpad events on macOS with a
+// CGEventTap and offers the permission checks and cursor locking that go with
+// it. It only builds on macOS with cgo enabled.
+package capture
+
+/*
+#cgo LDFLAGS: -framework ApplicationServices -framework CoreFoundation -framework CoreGraphics
+#include "tap_darwin.h"
+*/
+import "C"
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf16"
+
+	"laninput/internal/protocol"
+)
+
+// Permissions is the macOS TCC state relevant to event capture.
+type Permissions struct {
+	// Accessibility allows creating an active event tap that can suppress
+	// and modify events.
+	Accessibility bool `json:"accessibility"`
+	// ListenEvents is Input Monitoring: permission to observe keyboard input.
+	ListenEvents bool `json:"listenEvents"`
+	// PostEvents is permission to synthesize events (not required for capture).
+	PostEvents bool `json:"postEvents"`
+}
+
+// Ready reports whether both permissions required for an active tap are set.
+func (p Permissions) Ready() bool { return p.Accessibility && p.ListenEvents }
+
+// CheckPermissions reads the current TCC state without prompting.
+func CheckPermissions() Permissions {
+	return Permissions{
+		Accessibility: C.li_ax_trusted() != 0,
+		ListenEvents:  C.li_listen_preflight() != 0,
+		PostEvents:    C.li_post_preflight() != 0,
+	}
+}
+
+// PromptAccessibility asks macOS to show the Accessibility prompt (when not
+// already granted) and returns the resulting permission state.
+func PromptAccessibility() Permissions {
+	C.li_ax_prompt()
+	return CheckPermissions()
+}
+
+// RequestListenEvents asks macOS for Input Monitoring access and returns the
+// resulting permission state.
+func RequestListenEvents() Permissions {
+	C.li_listen_request()
+	return CheckPermissions()
+}
+
+// SettingsURL returns the System Settings deep link for a permission pane.
+// which is "accessibility", "listen" or "" for the Privacy root.
+func SettingsURL(which string) string {
+	switch which {
+	case "accessibility":
+		return "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+	case "listen":
+		return "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+	default:
+		return "x-apple.systempreferences:com.apple.preference.security?Privacy"
+	}
+}
+
+// EventHandler receives every captured event. It runs on the event tap thread
+// and must return quickly (enqueue, do not perform network I/O).
+type EventHandler func(protocol.InputEvent)
+
+// Tap is a running CGEventTap that suppresses local event delivery.
+type Tap struct {
+	handler  EventHandler
+	stopFlag atomic.Bool
+	done     chan struct{}
+
+	mu           sync.Mutex
+	tap          C.CFMachPortRef
+	source       C.CFRunLoopSourceRef
+	runLoop      C.CFRunLoopRef
+	cursorLocked bool
+	cursorMu     sync.Mutex
+
+	prevFlags uint64 // only touched on the tap thread
+}
+
+var (
+	activeMu  sync.RWMutex
+	activeTap *Tap
+)
+
+// macOS virtual key codes (from HIToolbox Events.h).
+const (
+	kVK_ANSI_A              = 0x00
+	kVK_ANSI_S              = 0x01
+	kVK_ANSI_D              = 0x02
+	kVK_ANSI_F              = 0x03
+	kVK_ANSI_H              = 0x04
+	kVK_ANSI_G              = 0x05
+	kVK_ANSI_Z              = 0x06
+	kVK_ANSI_X              = 0x07
+	kVK_ANSI_C              = 0x08
+	kVK_ANSI_V              = 0x09
+	kVK_ANSI_B              = 0x0B
+	kVK_ANSI_Q              = 0x0C
+	kVK_ANSI_W              = 0x0D
+	kVK_ANSI_E              = 0x0E
+	kVK_ANSI_R              = 0x0F
+	kVK_ANSI_Y              = 0x10
+	kVK_ANSI_T              = 0x11
+	kVK_ANSI_1              = 0x12
+	kVK_ANSI_2              = 0x13
+	kVK_ANSI_3              = 0x14
+	kVK_ANSI_4              = 0x15
+	kVK_ANSI_6              = 0x16
+	kVK_ANSI_5              = 0x17
+	kVK_ANSI_Equal          = 0x18
+	kVK_ANSI_9              = 0x19
+	kVK_ANSI_7              = 0x1A
+	kVK_ANSI_Minus          = 0x1B
+	kVK_ANSI_8              = 0x1C
+	kVK_ANSI_0              = 0x1D
+	kVK_ANSI_RightBracket   = 0x1E
+	kVK_ANSI_O              = 0x1F
+	kVK_ANSI_U              = 0x20
+	kVK_ANSI_LeftBracket    = 0x21
+	kVK_ANSI_I              = 0x22
+	kVK_ANSI_P              = 0x23
+	kVK_ANSI_Return         = 0x24
+	kVK_ANSI_L              = 0x25
+	kVK_ANSI_J              = 0x26
+	kVK_ANSI_Quote          = 0x27
+	kVK_ANSI_K              = 0x28
+	kVK_ANSI_Semicolon      = 0x29
+	kVK_ANSI_Backslash      = 0x2A
+	kVK_ANSI_Comma          = 0x2B
+	kVK_ANSI_Slash          = 0x2C
+	kVK_ANSI_N              = 0x2D
+	kVK_ANSI_M              = 0x2E
+	kVK_ANSI_Period         = 0x2F
+	kVK_ANSI_Grave          = 0x32
+	kVK_ANSI_KeypadDecimal  = 0x41
+	kVK_ANSI_KeypadMultiply = 0x43
+	kVK_ANSI_KeypadPlus     = 0x45
+	kVK_ANSI_KeypadClear    = 0x47
+	kVK_ANSI_KeypadDivide   = 0x4B
+	kVK_ANSI_KeypadEnter    = 0x4C
+	kVK_ANSI_KeypadMinus    = 0x4E
+	kVK_ANSI_KeypadEquals   = 0x51
+	kVK_ANSI_Keypad0        = 0x52
+	kVK_ANSI_Keypad1        = 0x53
+	kVK_ANSI_Keypad2        = 0x54
+	kVK_ANSI_Keypad3        = 0x55
+	kVK_ANSI_Keypad4        = 0x56
+	kVK_ANSI_Keypad5        = 0x57
+	kVK_ANSI_Keypad6        = 0x58
+	kVK_ANSI_Keypad7        = 0x59
+	kVK_ANSI_Keypad8        = 0x5B
+	kVK_ANSI_Keypad9        = 0x5C
+	kVK_F1                  = 0x7A
+	kVK_F2                  = 0x78
+	kVK_F3                  = 0x63
+	kVK_F4                  = 0x76
+	kVK_F5                  = 0x60
+	kVK_F6                  = 0x61
+	kVK_F7                  = 0x62
+	kVK_F8                  = 0x64
+	kVK_F9                  = 0x65
+	kVK_F10                 = 0x6D
+	kVK_F11                 = 0x67
+	kVK_F12                 = 0x6F
+	kVK_F13                 = 0x69
+	kVK_F14                 = 0x6B
+	kVK_F15                 = 0x71
+	kVK_F16                 = 0x6A
+	kVK_F17                 = 0x40
+	kVK_F18                 = 0x4F
+	kVK_F19                 = 0x50
+	kVK_F20                 = 0x5A
+	kVK_Help                = 0x72
+	kVK_Home                = 0x73
+	kVK_PageUp              = 0x74
+	kVK_ForwardDelete       = 0x75
+	kVK_End                 = 0x77
+	kVK_PageDown            = 0x79
+	kVK_LeftArrow           = 0x7B
+	kVK_RightArrow          = 0x7C
+	kVK_DownArrow           = 0x7D
+	kVK_UpArrow             = 0x7E
+	kVK_Tab                 = 0x30
+	kVK_Space               = 0x31
+	kVK_Delete              = 0x33
+	kVK_Escape              = 0x35
+	kVK_RightCommand        = 0x36
+	kVK_Command             = 0x37
+	kVK_Shift               = 0x38
+	kVK_CapsLock            = 0x39
+	kVK_Option              = 0x3A
+	kVK_Control             = 0x3B
+	kVK_RightShift          = 0x3C
+	kVK_RightOption         = 0x3D
+	kVK_RightControl        = 0x3E
+	kVK_Function            = 0x3F
+	kVK_ANSI_Insert         = 0x72 // Help key position; best-effort Insert
+)
+
+// CGEventType values.
+const (
+	cgEventLeftMouseDown     = 1
+	cgEventLeftMouseUp       = 2
+	cgEventRightMouseDown    = 3
+	cgEventRightMouseUp      = 4
+	cgEventMouseMoved        = 5
+	cgEventLeftMouseDragged  = 6
+	cgEventRightMouseDragged = 7
+	cgEventKeyDown           = 10
+	cgEventKeyUp             = 11
+	cgEventFlagsChanged      = 12
+	cgEventScrollWheel       = 22
+	cgEventOtherMouseDown    = 25
+	cgEventOtherMouseUp      = 26
+	cgEventOtherMouseDragged = 27
+)
+
+// CGEventFlags bits used by the capture layer.
+const (
+	cgFlagAlphaShift  = 0x00010000 // Caps Lock
+	cgFlagShift       = 0x00020000
+	cgFlagControl     = 0x00040000
+	cgFlagAlternate   = 0x00080000
+	cgFlagCommand     = 0x00100000
+	cgFlagNumericPad  = 0x00200000
+	cgFlagSecondaryFn = 0x00800000
+)
+
+// pixelsPerDetent converts trackpad pixel scrolling to wheel detents. Windows
+// expects 120 units per detent; the injector multiplies detents by 120.
+const pixelsPerDetent = 24.0
+
+// portableKey maps a macOS virtual key code to a portable protocol key.
+func portableKey(code uint16) protocol.Key {
+	switch code {
+	case kVK_ANSI_A:
+		return protocol.KeyA
+	case kVK_ANSI_S:
+		return protocol.KeyS
+	case kVK_ANSI_D:
+		return protocol.KeyD
+	case kVK_ANSI_F:
+		return protocol.KeyF
+	case kVK_ANSI_H:
+		return protocol.KeyH
+	case kVK_ANSI_G:
+		return protocol.KeyG
+	case kVK_ANSI_Z:
+		return protocol.KeyZ
+	case kVK_ANSI_X:
+		return protocol.KeyX
+	case kVK_ANSI_C:
+		return protocol.KeyC
+	case kVK_ANSI_V:
+		return protocol.KeyV
+	case kVK_ANSI_B:
+		return protocol.KeyB
+	case kVK_ANSI_Q:
+		return protocol.KeyQ
+	case kVK_ANSI_W:
+		return protocol.KeyW
+	case kVK_ANSI_E:
+		return protocol.KeyE
+	case kVK_ANSI_R:
+		return protocol.KeyR
+	case kVK_ANSI_Y:
+		return protocol.KeyY
+	case kVK_ANSI_T:
+		return protocol.KeyT
+	case kVK_ANSI_1:
+		return protocol.Key1
+	case kVK_ANSI_2:
+		return protocol.Key2
+	case kVK_ANSI_3:
+		return protocol.Key3
+	case kVK_ANSI_4:
+		return protocol.Key4
+	case kVK_ANSI_5:
+		return protocol.Key5
+	case kVK_ANSI_6:
+		return protocol.Key6
+	case kVK_ANSI_7:
+		return protocol.Key7
+	case kVK_ANSI_8:
+		return protocol.Key8
+	case kVK_ANSI_9:
+		return protocol.Key9
+	case kVK_ANSI_0:
+		return protocol.Key0
+	case kVK_ANSI_O:
+		return protocol.KeyO
+	case kVK_ANSI_U:
+		return protocol.KeyU
+	case kVK_ANSI_I:
+		return protocol.KeyI
+	case kVK_ANSI_P:
+		return protocol.KeyP
+	case kVK_ANSI_L:
+		return protocol.KeyL
+	case kVK_ANSI_J:
+		return protocol.KeyJ
+	case kVK_ANSI_K:
+		return protocol.KeyK
+	case kVK_ANSI_N:
+		return protocol.KeyN
+	case kVK_ANSI_M:
+		return protocol.KeyM
+	case kVK_ANSI_Return:
+		return protocol.KeyReturn
+	case kVK_ANSI_Equal:
+		return protocol.KeyEqual
+	case kVK_ANSI_Minus:
+		return protocol.KeyMinus
+	case kVK_ANSI_RightBracket:
+		return protocol.KeyRightBracket
+	case kVK_ANSI_LeftBracket:
+		return protocol.KeyLeftBracket
+	case kVK_ANSI_Quote:
+		return protocol.KeyQuote
+	case kVK_ANSI_Semicolon:
+		return protocol.KeySemicolon
+	case kVK_ANSI_Backslash:
+		return protocol.KeyBackslash
+	case kVK_ANSI_Comma:
+		return protocol.KeyComma
+	case kVK_ANSI_Slash:
+		return protocol.KeySlash
+	case kVK_ANSI_Period:
+		return protocol.KeyPeriod
+	case kVK_ANSI_Grave:
+		return protocol.KeyGrave
+	case kVK_ANSI_KeypadDecimal:
+		return protocol.KeyNumpadDecimal
+	case kVK_ANSI_KeypadMultiply:
+		return protocol.KeyNumpadMultiply
+	case kVK_ANSI_KeypadPlus:
+		return protocol.KeyNumpadAdd
+	case kVK_ANSI_KeypadDivide:
+		return protocol.KeyNumpadDivide
+	case kVK_ANSI_KeypadEnter:
+		return protocol.KeyNumpadEnter
+	case kVK_ANSI_KeypadMinus:
+		return protocol.KeyNumpadSubtract
+	case kVK_ANSI_KeypadEquals:
+		return protocol.KeyEqual
+	case kVK_ANSI_Keypad0:
+		return protocol.KeyNumpad0
+	case kVK_ANSI_Keypad1:
+		return protocol.KeyNumpad1
+	case kVK_ANSI_Keypad2:
+		return protocol.KeyNumpad2
+	case kVK_ANSI_Keypad3:
+		return protocol.KeyNumpad3
+	case kVK_ANSI_Keypad4:
+		return protocol.KeyNumpad4
+	case kVK_ANSI_Keypad5:
+		return protocol.KeyNumpad5
+	case kVK_ANSI_Keypad6:
+		return protocol.KeyNumpad6
+	case kVK_ANSI_Keypad7:
+		return protocol.KeyNumpad7
+	case kVK_ANSI_Keypad8:
+		return protocol.KeyNumpad8
+	case kVK_ANSI_Keypad9:
+		return protocol.KeyNumpad9
+	case kVK_F1:
+		return protocol.KeyF1
+	case kVK_F2:
+		return protocol.KeyF2
+	case kVK_F3:
+		return protocol.KeyF3
+	case kVK_F4:
+		return protocol.KeyF4
+	case kVK_F5:
+		return protocol.KeyF5
+	case kVK_F6:
+		return protocol.KeyF6
+	case kVK_F7:
+		return protocol.KeyF7
+	case kVK_F8:
+		return protocol.KeyF8
+	case kVK_F9:
+		return protocol.KeyF9
+	case kVK_F10:
+		return protocol.KeyF10
+	case kVK_F11:
+		return protocol.KeyF11
+	case kVK_F12:
+		return protocol.KeyF12
+	case kVK_F13:
+		return protocol.KeyF13
+	case kVK_F14:
+		return protocol.KeyF14
+	case kVK_F15:
+		return protocol.KeyF15
+	case kVK_F16:
+		return protocol.KeyF16
+	case kVK_F17:
+		return protocol.KeyF17
+	case kVK_F18:
+		return protocol.KeyF18
+	case kVK_F19:
+		return protocol.KeyF19
+	case kVK_F20:
+		return protocol.KeyF20
+	case kVK_Help:
+		return protocol.KeyInsert
+	case kVK_Home:
+		return protocol.KeyHome
+	case kVK_PageUp:
+		return protocol.KeyPageUp
+	case kVK_ForwardDelete:
+		return protocol.KeyDelete
+	case kVK_End:
+		return protocol.KeyEnd
+	case kVK_PageDown:
+		return protocol.KeyPageDown
+	case kVK_LeftArrow:
+		return protocol.KeyLeft
+	case kVK_RightArrow:
+		return protocol.KeyRight
+	case kVK_DownArrow:
+		return protocol.KeyDown
+	case kVK_UpArrow:
+		return protocol.KeyUp
+	case kVK_Tab:
+		return protocol.KeyTab
+	case kVK_Space:
+		return protocol.KeySpace
+	case kVK_Delete:
+		return protocol.KeyBackspace
+	case kVK_Escape:
+		return protocol.KeyEscape
+	}
+	return protocol.KeyUnknown
+}
+
+// modifierKey maps a macOS modifier keycode to its portable modifier key.
+func modifierKey(code uint16) protocol.Key {
+	switch code {
+	case kVK_Shift:
+		return protocol.KeyLeftShift
+	case kVK_RightShift:
+		return protocol.KeyRightShift
+	case kVK_Control:
+		return protocol.KeyLeftCtrl
+	case kVK_RightControl:
+		return protocol.KeyRightCtrl
+	case kVK_Option:
+		return protocol.KeyLeftAlt
+	case kVK_RightOption:
+		return protocol.KeyRightAlt
+	case kVK_Command:
+		return protocol.KeyLeftMeta
+	case kVK_RightCommand:
+		return protocol.KeyRightMeta
+	case kVK_Function:
+		return protocol.KeyFn
+	case kVK_CapsLock:
+		return protocol.KeyCapsLock
+	}
+	return protocol.KeyUnknown
+}
+
+// modifierFlag returns the CGEventFlags bit that tracks a portable modifier.
+func modifierFlag(k protocol.Key) uint64 {
+	switch k {
+	case protocol.KeyLeftShift, protocol.KeyRightShift:
+		return cgFlagShift
+	case protocol.KeyLeftCtrl, protocol.KeyRightCtrl:
+		return cgFlagControl
+	case protocol.KeyLeftAlt, protocol.KeyRightAlt:
+		return cgFlagAlternate
+	case protocol.KeyLeftMeta, protocol.KeyRightMeta:
+		return cgFlagCommand
+	case protocol.KeyFn:
+		return cgFlagSecondaryFn
+	case protocol.KeyCapsLock:
+		return cgFlagAlphaShift
+	}
+	return 0
+}
+
+// modsFromFlags converts a CGEventFlags snapshot into protocol.Mods.
+func modsFromFlags(flags uint64) protocol.Mods {
+	var m protocol.Mods
+	if flags&cgFlagShift != 0 {
+		m |= protocol.ModShift
+	}
+	if flags&cgFlagControl != 0 {
+		m |= protocol.ModCtrl
+	}
+	if flags&cgFlagAlternate != 0 {
+		m |= protocol.ModAlt
+	}
+	if flags&cgFlagCommand != 0 {
+		m |= protocol.ModMeta
+	}
+	if flags&cgFlagAlphaShift != 0 {
+		m |= protocol.ModCapsLock
+	}
+	if flags&cgFlagSecondaryFn != 0 {
+		m |= protocol.ModFn
+	}
+	if flags&cgFlagNumericPad != 0 {
+		m |= protocol.ModNumpad
+	}
+	return m
+}
+
+// mouseButtonFromEvent maps macOS button numbers to protocol mouse buttons.
+// Button 0 is left, 1 right, 2 middle, 3 and 4 the extra side buttons.
+func mouseButtonFromEvent(cgType uint32, button uint16) (uint16, bool) {
+	switch cgType {
+	case cgEventLeftMouseDown, cgEventLeftMouseUp:
+		return protocol.ButtonLeft, true
+	case cgEventRightMouseDown, cgEventRightMouseUp:
+		return protocol.ButtonRight, true
+	case cgEventOtherMouseDown, cgEventOtherMouseUp:
+		switch button {
+		case 2:
+			return protocol.ButtonMiddle, true
+		case 3:
+			return protocol.ButtonBack, true
+		case 4:
+			return protocol.ButtonForward, true
+		}
+	}
+	return 0, false
+}
+
+// printableText converts UTF-16 units from CGEventKeyboardGetUnicodeString to
+// a printable string accepted by protocol.InputEvent (control characters are
+// dropped, length is capped at MaxTextBytes on a rune boundary).
+func printableText(units []uint16) string {
+	if len(units) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range utf16.Decode(units) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0xfffd {
+			continue
+		}
+		n := len(string(r))
+		if b.Len()+n > protocol.MaxTextBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func eventTapError(p Permissions) error {
+	var missing []string
+	if !p.Accessibility {
+		missing = append(missing, "Accessibility (辅助功能)")
+	}
+	if !p.ListenEvents {
+		missing = append(missing, "Input Monitoring (输入监控)")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("capture: missing macOS permission: %s", strings.Join(missing, ", "))
+	}
+	return errors.New("capture: CGEventTapCreate failed (Accessibility/Input Monitoring denied by macOS?)")
+}
+
+// StartTap creates an active CGEventTap and starts its run loop on a dedicated
+// OS thread. While running, matching events are suppressed locally and passed
+// to handler. The caller must call Stop.
+func StartTap(handler EventHandler) (*Tap, error) {
+	if handler == nil {
+		return nil, errors.New("capture: nil event handler")
+	}
+	if perms := CheckPermissions(); !perms.Ready() {
+		return nil, eventTapError(perms)
+	}
+	t := &Tap{handler: handler, done: make(chan struct{})}
+	setup := make(chan error, 1)
+	go t.run(setup)
+	if err := <-setup; err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func (t *Tap) run(setup chan<- error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	tap := C.li_tap_create()
+	if tap == 0 {
+		setup <- eventTapError(CheckPermissions())
+		return
+	}
+	source := C.li_tap_source(tap)
+	if source == 0 {
+		C.li_tap_dispose(tap)
+		setup <- errors.New("capture: CFRunLoopSource creation failed")
+		return
+	}
+	runLoop := C.li_runloop_add_source(source)
+
+	t.mu.Lock()
+	t.tap, t.source, t.runLoop = tap, source, runLoop
+	t.mu.Unlock()
+	activeMu.Lock()
+	activeTap = t
+	activeMu.Unlock()
+
+	C.li_tap_enable(tap, 1)
+	setup <- nil
+
+	// Process events in short run-loop slices so Stop can be observed without
+	// stopping the run loop from another thread.
+	for !t.stopFlag.Load() {
+		C.li_runloop_run_step(0.05)
+	}
+
+	C.li_tap_enable(tap, 0)
+	activeMu.Lock()
+	if activeTap == t {
+		activeTap = nil
+	}
+	activeMu.Unlock()
+	C.li_runloop_remove_source(runLoop, source)
+	C.li_source_dispose(source)
+	C.li_tap_dispose(tap)
+	close(t.done)
+}
+
+// Stop disables the tap, restores the local cursor and waits for the tap
+// thread to exit. Stop is idempotent.
+func (t *Tap) Stop() {
+	if t == nil {
+		return
+	}
+	if t.stopFlag.CompareAndSwap(false, true) {
+		<-t.done
+	}
+	t.UnlockCursor()
+}
+
+// LockCursor hides the local pointer and detaches it from mouse movement. Call
+// it after the tap is running and events are being forwarded.
+func (t *Tap) LockCursor() {
+	if t == nil {
+		return
+	}
+	t.cursorMu.Lock()
+	defer t.cursorMu.Unlock()
+	if t.cursorLocked {
+		return
+	}
+	C.li_cursor_lock()
+	t.cursorLocked = true
+}
+
+// UnlockCursor restores the pointer and cursor association. Idempotent.
+func (t *Tap) UnlockCursor() {
+	if t == nil {
+		return
+	}
+	t.cursorMu.Lock()
+	defer t.cursorMu.Unlock()
+	if !t.cursorLocked {
+		return
+	}
+	C.li_cursor_unlock()
+	t.cursorLocked = false
+}
+
+//export goTapCallback
+func goTapCallback(proxy C.uintptr_t, typ C.uint32_t, event C.uintptr_t, refcon C.uintptr_t) {
+	activeMu.RLock()
+	t := activeTap
+	activeMu.RUnlock()
+	if t == nil || t.stopFlag.Load() {
+		return
+	}
+	t.handleRaw(uint32(typ), uintptr(event))
+}
+
+func (t *Tap) handleRaw(typ uint32, event uintptr) {
+	var raw C.li_raw_event
+	C.li_read_raw(C.uintptr_t(event), C.uint32_t(typ), &raw)
+	cgType := uint32(raw.etype)
+	flags := uint64(raw.flags)
+	mods := modsFromFlags(flags)
+	ts := time.Now().UnixMicro()
+	keycode := uint16(raw.keycode)
+
+	switch cgType {
+	case cgEventKeyDown:
+		k := portableKey(keycode)
+		ev := protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(k), Mods: mods, TimestampUs: ts}
+		// Text is only attached when no shortcut modifier is held; with
+		// Control/Alt/Command the physical key is sent so Windows shortcuts work.
+		if !mods.Has(protocol.ModCtrl) && !mods.Has(protocol.ModAlt) && !mods.Has(protocol.ModMeta) {
+			n := int(raw.text_len)
+			if n > 8 {
+				n = 8
+			}
+			var units [8]uint16
+			for i := 0; i < n; i++ {
+				units[i] = uint16(raw.text[i])
+			}
+			ev.Text = printableText(units[:n])
+		}
+		t.handler(ev)
+
+	case cgEventKeyUp:
+		k := portableKey(keycode)
+		ev := protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(k), Mods: mods, TimestampUs: ts}
+		t.handler(ev)
+
+	case cgEventFlagsChanged:
+		k := modifierKey(keycode)
+		if k == protocol.KeyUnknown {
+			t.prevFlags = flags
+			return
+		}
+		mask := modifierFlag(k)
+		nowDown := flags&mask != 0
+		wasDown := t.prevFlags&mask != 0
+		t.prevFlags = flags
+		if nowDown == wasDown {
+			return
+		}
+		kind := protocol.KindKeyUp
+		if nowDown {
+			kind = protocol.KindKeyDown
+		}
+		t.handler(protocol.InputEvent{Kind: kind, Code: uint16(k), Mods: mods, TimestampUs: ts})
+
+	case cgEventMouseMoved, cgEventLeftMouseDragged, cgEventRightMouseDragged, cgEventOtherMouseDragged:
+		dx, dy := float32(raw.delta_x), float32(raw.delta_y)
+		if dx == 0 && dy == 0 {
+			return
+		}
+		t.handler(protocol.InputEvent{Kind: protocol.KindMouseMove, Mods: mods, X: dx, Y: dy, TimestampUs: ts})
+
+	case cgEventLeftMouseDown, cgEventRightMouseDown, cgEventOtherMouseDown:
+		if btn, ok := mouseButtonFromEvent(cgType, uint16(raw.button)); ok {
+			t.handler(protocol.InputEvent{Kind: protocol.KindMouseDown, Code: btn, Mods: mods, TimestampUs: ts})
+		}
+
+	case cgEventLeftMouseUp, cgEventRightMouseUp, cgEventOtherMouseUp:
+		if btn, ok := mouseButtonFromEvent(cgType, uint16(raw.button)); ok {
+			t.handler(protocol.InputEvent{Kind: protocol.KindMouseUp, Code: btn, Mods: mods, TimestampUs: ts})
+		}
+
+	case cgEventScrollWheel:
+		ev := protocol.InputEvent{Kind: protocol.KindScroll, Mods: mods, TimestampUs: ts}
+		if raw.continuous != 0 {
+			ev.Flags = protocol.FlagPreciseScroll
+			ev.X = float32(raw.point_x / pixelsPerDetent)
+			ev.Y = float32(raw.point_y / pixelsPerDetent)
+		} else {
+			ev.X = float32(raw.line_x)
+			ev.Y = float32(raw.line_y)
+		}
+		if ev.X != 0 || ev.Y != 0 {
+			t.handler(ev)
+		}
+	}
+}

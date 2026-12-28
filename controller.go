@@ -1,0 +1,1633 @@
+//go:build darwin
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/egoist/mygo"
+
+	"laninput/internal/capture"
+	"laninput/internal/discovery"
+	"laninput/internal/identity"
+	"laninput/internal/logging"
+	"laninput/internal/protocol"
+	"laninput/internal/sender"
+	"laninput/internal/trust"
+)
+
+const (
+	maxLogLines     = 240
+	pairTimeout     = 130 * time.Second
+	onlineWindow    = 2 * time.Minute
+	inputQueueSize  = 4096
+	disconnectWait  = 5 * time.Second
+	initialBackoff  = 500 * time.Millisecond
+	maxBackoff      = 5 * time.Second
+	statsInterval   = 500 * time.Millisecond
+	permissionPoll  = 750 * time.Millisecond
+	connectTimeout  = 10 * time.Second
+	shortcutToggle  = "Ctrl+Alt+Space"
+	shortcutRelease = "Ctrl+Alt+Escape"
+)
+
+// EventStatusName is the broadcast event name used by the frontend.
+const EventStatusName = "status"
+
+// Status broadcasts a full AppState snapshot to every open page.
+var Status = mygo.NewEvent[AppState](EventStatusName)
+
+// PermissionsStatus is the macOS TCC state shown in the header.
+type PermissionsStatus struct {
+	Accessibility bool   `json:"accessibility"`
+	ListenEvents  bool   `json:"listenEvents"`
+	PostEvents    bool   `json:"postEvents"`
+	Ready         bool   `json:"ready"`
+	CaptureError  string `json:"captureError"`
+}
+
+// DeviceView is one row in the device roster. It merges the trust store,
+// manual addresses and mDNS discoveries.
+type DeviceView struct {
+	Key         string `json:"key"`
+	Name        string `json:"name"`
+	DeviceID    string `json:"deviceId"`
+	Fingerprint string `json:"fingerprint"`
+	Endpoint    string `json:"endpoint"`
+	Role        string `json:"role"`
+	Source      string `json:"source"`
+	Trusted     bool   `json:"trusted"`
+	Online      bool   `json:"online"`
+	LastSeen    int64  `json:"lastSeen"`
+}
+
+// ConnectionView describes the sender session state machine.
+type ConnectionView struct {
+	State         string  `json:"state"`
+	DeviceKey     string  `json:"deviceKey"`
+	DeviceName    string  `json:"deviceName"`
+	Endpoint      string  `json:"endpoint"`
+	SessionID     string  `json:"sessionId"`
+	LatencyMs     float64 `json:"latencyMs"`
+	EventsSent    uint64  `json:"eventsSent"`
+	EventsDropped uint64  `json:"eventsDropped"`
+	LastError     string  `json:"lastError"`
+}
+
+// PairingView is the in-flight pairing prompt with the 6-digit SAS.
+type PairingView struct {
+	Active      bool   `json:"active"`
+	State       string `json:"state"`
+	DeviceName  string `json:"deviceName"`
+	DeviceID    string `json:"deviceId"`
+	Fingerprint string `json:"fingerprint"`
+	Endpoint    string `json:"endpoint"`
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+}
+
+// LogLine is one line of the in-app log tail.
+type LogLine struct {
+	Time    string `json:"time"`
+	Level   string `json:"level"`
+	Message string `json:"message"`
+}
+
+// ShortcutInfo lists the shortcuts the app listens for.
+type ShortcutInfo struct {
+	Toggle  string `json:"toggle"`
+	Release string `json:"release"`
+}
+
+// AppState is everything the UI needs, pushed on the status event.
+type AppState struct {
+	DeviceName  string            `json:"deviceName"`
+	DeviceID    string            `json:"deviceId"`
+	Fingerprint string            `json:"fingerprint"`
+	Version     string            `json:"version"`
+	DataDir     string            `json:"dataDir"`
+	Permissions PermissionsStatus `json:"permissions"`
+	Devices     []DeviceView      `json:"devices"`
+	Connection  ConnectionView    `json:"connection"`
+	Pairing     PairingView       `json:"pairing"`
+	Logs        []LogLine         `json:"logs"`
+	Shortcuts   ShortcutInfo      `json:"shortcuts"`
+	LastError   string            `json:"lastError"`
+}
+
+// Controller coordinates discovery, pairing, the sender session and capture.
+// Every exported method is bound to the frontend as Controller.<method>.
+type Controller struct {
+	id          *identity.Identity
+	store       *trust.Store
+	log         *logging.Logger
+	dataDir     string
+	manualPath  string
+	deviceName  string
+	deviceID    string
+	fingerprint string
+
+	mu            sync.Mutex
+	permissions   capture.Permissions
+	captureErr    string
+	discovered    map[string]discovery.Device
+	manual        []string
+	devices       []DeviceView
+	conn          ConnectionView
+	pairing       PairingView
+	lastError     string
+	pairActive    bool
+	pairWaitCh    chan bool
+	pairCancel    context.CancelFunc
+	pairCancelled bool
+
+	connCancel context.CancelFunc
+	connDone   chan struct{}
+	sess       *sender.Session
+	connTarget sender.Target
+	connKey    string
+
+	eventsSent    atomic.Uint64
+	eventsDropped atomic.Uint64
+
+	ctx      context.Context
+	cancel   context.CancelFunc
+	disc     *discovery.Service
+	wg       sync.WaitGroup
+	shutOnce sync.Once
+
+	logsMu sync.Mutex
+	logs   []LogLine
+
+	controlMu  sync.Mutex
+	capturing  bool
+	activeSess *sender.Session
+	inputCh    chan protocol.InputEvent
+	pumpCancel context.CancelFunc
+	tap        *capture.Tap
+}
+
+type manualFile struct {
+	Endpoints []string `json:"endpoints"`
+}
+
+// NewController opens the data directory, loads or creates the identity and
+// trust store, and prepares the initial state. Start begins discovery.
+func NewController() (*Controller, error) {
+	dataDir, err := resolveDataDir()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	hostname, err := os.Hostname()
+	if err != nil || strings.TrimSpace(hostname) == "" {
+		hostname = "MacBook"
+	}
+	hostname = strings.TrimSpace(hostname)
+
+	c := &Controller{
+		dataDir:    dataDir,
+		manualPath: filepath.Join(dataDir, "manual.json"),
+		discovered: make(map[string]discovery.Device),
+	}
+	log, err := logging.New(filepath.Join(dataDir, "sender.log"), c.onLogLine)
+	if err != nil {
+		return nil, err
+	}
+	c.log = log
+
+	id, err := identity.LoadOrCreate(filepath.Join(dataDir, "identity.json"), hostname)
+	if err != nil {
+		log.Close()
+		return nil, err
+	}
+	store, err := trust.Load(filepath.Join(dataDir, "peers.json"))
+	if err != nil {
+		log.Close()
+		return nil, err
+	}
+	c.id = id
+	c.store = store
+	dev := id.DeviceInfo(protocol.RoleSender)
+	c.deviceName = dev.Name
+	c.deviceID = dev.DeviceID
+	c.fingerprint = id.Fingerprint()
+	c.permissions = capture.CheckPermissions()
+	c.conn = ConnectionView{State: "disconnected"}
+	c.loadManual()
+	c.mu.Lock()
+	c.rebuildDevicesLocked()
+	c.mu.Unlock()
+	return c, nil
+}
+
+func resolveDataDir() (string, error) {
+	if override := strings.TrimSpace(os.Getenv("LANINPUT_DATA_DIR")); override != "" {
+		return override, nil
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("locate config dir: %w", err)
+	}
+	return filepath.Join(base, "LanInput"), nil
+}
+
+// start launches mDNS browsing, permission polling and session statistics.
+func (c *Controller) start() {
+	c.mu.Lock()
+	if c.ctx != nil {
+		c.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.ctx = ctx
+	c.cancel = cancel
+	c.mu.Unlock()
+
+	c.disc = discovery.Start(ctx, discovery.Options{
+		Instance:    c.deviceName,
+		DeviceID:    c.deviceID,
+		Fingerprint: c.fingerprint,
+		Role:        protocol.RoleSender,
+		Port:        0,
+		OnFound:     c.onDiscovered,
+		Log:         c.log,
+	})
+
+	c.wg.Add(2)
+	go func() {
+		defer c.wg.Done()
+		c.statsLoop(ctx)
+	}()
+	go func() {
+		defer c.wg.Done()
+		c.permissionLoop(ctx)
+	}()
+
+	c.log.Infof("LanInput sender ready: %q (%s), data dir %s", c.deviceName, c.deviceID, c.dataDir)
+	if p := c.permissions; !p.Ready() {
+		c.log.Warnf("capture permissions incomplete: accessibility=%v inputMonitoring=%v", p.Accessibility, p.ListenEvents)
+	}
+	c.emit()
+}
+
+// shutdown stops capture, discovery, sessions and closes the log file.
+func (c *Controller) shutdown() {
+	c.shutOnce.Do(func() {
+		c.log.Infof("shutting down")
+		_ = c.Disconnect()
+
+		c.mu.Lock()
+		c.pairCancelled = true
+		wait := c.pairWaitCh
+		c.pairWaitCh = nil
+		cancelPair := c.pairCancel
+		c.pairCancel = nil
+		c.pairActive = false
+		c.pairing = PairingView{}
+		cancel := c.cancel
+		disc := c.disc
+		c.mu.Unlock()
+
+		if wait != nil {
+			select {
+			case wait <- false:
+			default:
+			}
+		}
+		if cancelPair != nil {
+			cancelPair()
+		}
+		if cancel != nil {
+			cancel()
+		}
+		if disc != nil {
+			disc.Stop()
+		}
+		c.wg.Wait()
+		_ = c.log.Close()
+	})
+}
+
+// GetState returns the current snapshot.
+func (c *Controller) GetState() AppState {
+	return c.snapshot()
+}
+
+// RefreshPermissions re-reads the macOS TCC state without prompting.
+func (c *Controller) RefreshPermissions() PermissionsStatus {
+	p := capture.CheckPermissions()
+	return c.applyPermissions(p)
+}
+
+// PromptAccessibility shows the system Accessibility prompt when needed.
+func (c *Controller) PromptAccessibility() PermissionsStatus {
+	p := capture.PromptAccessibility()
+	return c.applyPermissions(p)
+}
+
+// RequestListenEvents asks macOS for Input Monitoring access.
+func (c *Controller) RequestListenEvents() PermissionsStatus {
+	p := capture.RequestListenEvents()
+	return c.applyPermissions(p)
+}
+
+// OpenPermissionSettings opens the matching System Settings privacy pane.
+// which is "accessibility", "listen" or "" for the privacy root.
+func (c *Controller) OpenPermissionSettings(which string) error {
+	url := capture.SettingsURL(which)
+	if url == "" {
+		return errors.New("此构建不支持打开系统权限设置")
+	}
+	return mygo.Shell.OpenExternal(url)
+}
+
+func (c *Controller) applyPermissions(p capture.Permissions) PermissionsStatus {
+	c.mu.Lock()
+	changed := p != c.permissions
+	c.permissions = p
+	if p.Ready() && c.captureErr != "" {
+		c.captureErr = ""
+		changed = true
+	}
+	st := c.permissionsLocked()
+	c.mu.Unlock()
+	if changed {
+		c.emit()
+	}
+	return st
+}
+
+func (c *Controller) permissionsLocked() PermissionsStatus {
+	return PermissionsStatus{
+		Accessibility: c.permissions.Accessibility,
+		ListenEvents:  c.permissions.ListenEvents,
+		PostEvents:    c.permissions.PostEvents,
+		Ready:         c.permissions.Ready(),
+		CaptureError:  c.captureErr,
+	}
+}
+
+// AddManualDevice validates and remembers a host[:port] address, defaulting to
+// the LanInput port when none is given.
+func (c *Controller) AddManualDevice(raw string) error {
+	ep, err := normalizeEndpoint(raw)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	for _, existing := range c.manual {
+		if existing == ep {
+			c.mu.Unlock()
+			return errors.New("该地址已在设备列表中")
+		}
+	}
+	for _, d := range c.discovered {
+		if d.Endpoint == ep {
+			c.mu.Unlock()
+			return errors.New("该地址已通过 mDNS 发现，无需手动添加")
+		}
+	}
+	for _, p := range c.store.List() {
+		if p.Endpoint == ep {
+			c.mu.Unlock()
+			return errors.New("该地址已是已配对设备")
+		}
+	}
+	c.manual = append(c.manual, ep)
+	if err := c.saveManualLocked(); err != nil {
+		c.manual = c.manual[:len(c.manual)-1]
+		c.mu.Unlock()
+		return fmt.Errorf("保存手动地址失败：%w", err)
+	}
+	c.rebuildDevicesLocked()
+	c.mu.Unlock()
+	c.log.Infof("manual device added: %s", ep)
+	c.emit()
+	return nil
+}
+
+// PairDevice starts first-time pairing with a device from the roster. The
+// verification code is then shown in Pairing and must be confirmed with
+// RespondPairing.
+func (c *Controller) PairDevice(key string) error {
+	c.mu.Lock()
+	view, ok := c.findDeviceLocked(key)
+	if !ok {
+		c.mu.Unlock()
+		return errors.New("设备不存在，请刷新后重试")
+	}
+	if view.Trusted {
+		c.mu.Unlock()
+		return errors.New("设备已配对，直接连接即可")
+	}
+	if view.Endpoint == "" {
+		c.mu.Unlock()
+		return errors.New("设备缺少可用地址")
+	}
+	if c.pairActive {
+		c.mu.Unlock()
+		return errors.New("已有配对流程进行中")
+	}
+	if c.ctx == nil {
+		c.mu.Unlock()
+		return errors.New("应用尚未就绪")
+	}
+	pairCtx, cancel := context.WithTimeout(c.ctx, pairTimeout)
+	wait := make(chan bool, 1)
+	c.pairActive = true
+	c.pairWaitCh = wait
+	c.pairCancel = cancel
+	c.pairCancelled = false
+	c.pairing = PairingView{
+		Active:      true,
+		State:       "connecting",
+		DeviceName:  view.Name,
+		DeviceID:    view.DeviceID,
+		Fingerprint: view.Fingerprint,
+		Endpoint:    view.Endpoint,
+		Message:     "正在连接并请求配对…",
+	}
+	c.lastError = ""
+	endpoint := view.Endpoint
+	displayName := view.Name
+	c.mu.Unlock()
+	c.emit()
+	c.log.Infof("starting pairing with %q at %s", displayName, endpoint)
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		peer, err := sender.Pair(pairCtx, c.id, endpoint, sender.PairCallbacks{
+			OnChallenge: func(ctx context.Context, code string, info protocol.DeviceInfo) (bool, error) {
+				c.mu.Lock()
+				if !c.pairActive || c.pairWaitCh == nil {
+					c.mu.Unlock()
+					return false, sender.ErrPairingRejected
+				}
+				c.pairing = PairingView{
+					Active:      true,
+					State:       "awaiting",
+					DeviceName:  info.Name,
+					DeviceID:    info.DeviceID,
+					Fingerprint: info.Fingerprint,
+					Endpoint:    endpoint,
+					Code:        code,
+					Message:     "核对接收端显示的验证码是否一致",
+				}
+				waitCh := c.pairWaitCh
+				c.mu.Unlock()
+				c.emit()
+				c.log.Infof("pairing challenge from %q: code %s, waiting for local confirmation", info.Name, code)
+				select {
+				case approved := <-waitCh:
+					return approved, nil
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
+			},
+		}, c.log)
+
+		c.mu.Lock()
+		cancelled := c.pairCancelled
+		c.pairCancelled = false
+		c.pairActive = false
+		c.pairWaitCh = nil
+		c.pairing = PairingView{}
+		if cancel := c.pairCancel; cancel != nil {
+			cancel()
+		}
+		c.pairCancel = nil
+		failMsg := ""
+		manualSaveErr := ""
+		if err != nil {
+			switch {
+			case cancelled || errors.Is(err, context.Canceled):
+				cancelled = true
+			case errors.Is(err, sender.ErrPairingRejected):
+				// A local rejection is a normal outcome, not an error banner.
+				cancelled = true
+			case errors.Is(err, context.DeadlineExceeded):
+				failMsg = "配对超时，请重试"
+			default:
+				failMsg = "配对失败：" + err.Error()
+			}
+			if failMsg != "" {
+				c.lastError = failMsg
+			}
+		} else if addErr := c.store.Add(peer); addErr != nil {
+			err = addErr
+			failMsg = "保存信任列表失败：" + addErr.Error()
+			c.lastError = failMsg
+		} else {
+			c.lastError = ""
+			if c.removeManualLocked(peer.Endpoint) {
+				if saveErr := c.saveManualLocked(); saveErr != nil {
+					manualSaveErr = saveErr.Error()
+				}
+			}
+		}
+		c.rebuildDevicesLocked()
+		c.mu.Unlock()
+		c.emit()
+
+		if manualSaveErr != "" {
+			c.log.Warnf("save manual devices: %s", manualSaveErr)
+		}
+		if err != nil {
+			if cancelled {
+				c.log.Infof("pairing cancelled")
+			} else {
+				c.log.Warnf("%s", failMsg)
+			}
+			return
+		}
+		c.log.Infof("pairing complete: %q (%s) added to trust store", peer.Name, shortFP(peer.Fingerprint))
+		if connErr := c.ConnectDevice(peer.Fingerprint); connErr != nil {
+			c.log.Warnf("auto-connect after pairing failed: %v", connErr)
+		}
+	}()
+	return nil
+}
+
+// RespondPairing approves or rejects the code shown in the pairing prompt.
+func (c *Controller) RespondPairing(approve bool) error {
+	c.mu.Lock()
+	if !c.pairActive || c.pairWaitCh == nil || c.pairing.State != "awaiting" {
+		c.mu.Unlock()
+		return errors.New("当前没有等待确认的验证码")
+	}
+	wait := c.pairWaitCh
+	c.pairWaitCh = nil
+	c.pairing.State = "submitting"
+	if approve {
+		c.pairing.Message = "已确认，等待接收端确认…"
+	} else {
+		c.pairing.Message = "已拒绝，正在通知接收端…"
+	}
+	c.mu.Unlock()
+	select {
+	case wait <- approve:
+	default:
+	}
+	c.emit()
+	if approve {
+		c.log.Infof("local pairing confirmation accepted")
+	} else {
+		c.log.Infof("local pairing confirmation rejected")
+	}
+	return nil
+}
+
+// CancelPairing aborts an in-flight pairing attempt.
+func (c *Controller) CancelPairing() error {
+	c.mu.Lock()
+	if !c.pairActive {
+		c.mu.Unlock()
+		return nil
+	}
+	c.pairCancelled = true
+	wait := c.pairWaitCh
+	c.pairWaitCh = nil
+	cancel := c.pairCancel
+	c.mu.Unlock()
+	if wait != nil {
+		select {
+		case wait <- false:
+		default:
+		}
+	}
+	if cancel != nil {
+		cancel()
+	}
+	return nil
+}
+
+// ForgetDevice removes a device's trust, manual address or cached mDNS entry.
+func (c *Controller) ForgetDevice(key string) error {
+	c.mu.Lock()
+	view, ok := c.findDeviceLocked(key)
+	if !ok {
+		c.mu.Unlock()
+		return errors.New("设备不存在，请刷新后重试")
+	}
+	active := c.connKey == key || (view.Fingerprint != "" && c.connTarget.Fingerprint == view.Fingerprint)
+	c.mu.Unlock()
+
+	if active {
+		if err := c.Disconnect(); err != nil {
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	removedTrust := false
+	if view.Trusted && view.Fingerprint != "" {
+		removed, err := c.store.Remove(view.Fingerprint)
+		if err != nil {
+			c.mu.Unlock()
+			return fmt.Errorf("移除信任失败：%w", err)
+		}
+		removedTrust = removed
+	}
+	removedManual := false
+	manualSaveErr := ""
+	if view.Source == "manual" {
+		if ep, err := normalizeEndpoint(view.Endpoint); err == nil {
+			if c.removeManualLocked(ep) {
+				removedManual = true
+				if err := c.saveManualLocked(); err != nil {
+					manualSaveErr = err.Error()
+				}
+			}
+		}
+	}
+	removedDiscovered := false
+	if view.Source == "mdns" {
+		if _, ok := c.discovered[view.DeviceID]; ok {
+			delete(c.discovered, view.DeviceID)
+			removedDiscovered = true
+		}
+	}
+	c.rebuildDevicesLocked()
+	c.mu.Unlock()
+
+	if manualSaveErr != "" {
+		c.log.Warnf("save manual devices: %s", manualSaveErr)
+	}
+	if removedTrust || removedManual || removedDiscovered {
+		c.log.Infof("removed device entry %q (%s)", view.Name, view.Endpoint)
+	}
+	c.emit()
+	return nil
+}
+
+// ConnectDevice dials a trusted device and keeps the session alive with
+// automatic reconnect.
+func (c *Controller) ConnectDevice(key string) error {
+	c.mu.Lock()
+	view, ok := c.findDeviceLocked(key)
+	if !ok {
+		c.mu.Unlock()
+		return errors.New("设备不存在，请刷新后重试")
+	}
+	if !view.Trusted || view.Fingerprint == "" {
+		c.mu.Unlock()
+		return errors.New("请先完成配对，再连接设备")
+	}
+	if view.Endpoint == "" {
+		c.mu.Unlock()
+		return errors.New("设备缺少可用地址")
+	}
+	if c.conn.State != "disconnected" && c.conn.State != "error" && c.connKey == key && c.sess != nil {
+		c.mu.Unlock()
+		return nil
+	}
+	if c.ctx == nil {
+		c.mu.Unlock()
+		return errors.New("应用尚未就绪")
+	}
+	c.mu.Unlock()
+
+	if err := c.Disconnect(); err != nil {
+		return err
+	}
+
+	target := sender.Target{Endpoint: view.Endpoint, Fingerprint: view.Fingerprint, Name: view.Name}
+	c.mu.Lock()
+	if c.ctx == nil {
+		c.mu.Unlock()
+		return errors.New("应用尚未就绪")
+	}
+	ctx, cancel := context.WithCancel(c.ctx)
+	done := make(chan struct{})
+	c.connCancel = cancel
+	c.connDone = done
+	c.connTarget = target
+	c.connKey = key
+	c.sess = nil
+	c.eventsSent.Store(0)
+	c.eventsDropped.Store(0)
+	c.conn = ConnectionView{
+		State:      "connecting",
+		DeviceKey:  key,
+		DeviceName: view.Name,
+		Endpoint:   view.Endpoint,
+	}
+	c.lastError = ""
+	c.mu.Unlock()
+	c.emit()
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.runConnection(ctx, target, key, done)
+	}()
+	return nil
+}
+
+// Disconnect stops any active control and closes the current session.
+func (c *Controller) Disconnect() error {
+	_ = c.StopControl()
+
+	c.mu.Lock()
+	cancel := c.connCancel
+	done := c.connDone
+	sess := c.sess
+	hadConnection := c.conn.State != "disconnected" || sess != nil || c.connKey != ""
+	deviceName := c.conn.DeviceName
+	c.connCancel = nil
+	c.connDone = nil
+	c.sess = nil
+	c.connTarget = sender.Target{}
+	c.connKey = ""
+	c.conn = ConnectionView{State: "disconnected"}
+	c.lastError = ""
+	c.eventsSent.Store(0)
+	c.eventsDropped.Store(0)
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if sess != nil {
+		_ = sess.Close()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(disconnectWait):
+			c.log.Warnf("timed out waiting for connection loop to stop")
+		}
+	}
+	if hadConnection {
+		c.log.Infof("disconnected from %q", deviceName)
+	}
+	c.emit()
+	return nil
+}
+
+func (c *Controller) runConnection(ctx context.Context, target sender.Target, key string, done chan struct{}) {
+	defer close(done)
+	backoff := initialBackoff
+	first := true
+	for {
+		if !first {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+		first = false
+		if ctx.Err() != nil {
+			return
+		}
+		if !c.updateConn(done, func(v *ConnectionView) {
+			v.State = "connecting"
+			v.DeviceKey = key
+			v.DeviceName = target.Name
+			v.Endpoint = target.Endpoint
+			v.LastError = ""
+		}) {
+			return
+		}
+
+		dialCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+		sess, err := sender.Dial(dialCtx, c.id, target, c.log)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			c.log.Warnf("connect to %q (%s) failed: %v", target.Name, target.Endpoint, err)
+			if fatalDialError(err) {
+				c.updateConn(done, func(v *ConnectionView) {
+					v.State = "error"
+					v.LastError = err.Error()
+				})
+				c.mu.Lock()
+				if c.connDone == done {
+					c.lastError = "无法连接设备：" + err.Error()
+				}
+				c.mu.Unlock()
+				c.emit()
+				return
+			}
+			c.updateConn(done, func(v *ConnectionView) {
+				v.State = "reconnecting"
+				v.LastError = err.Error()
+			})
+			continue
+		}
+
+		backoff = initialBackoff
+		c.mu.Lock()
+		if c.connDone != done || ctx.Err() != nil {
+			c.mu.Unlock()
+			_ = sess.Close()
+			return
+		}
+		c.sess = sess
+		c.eventsSent.Store(0)
+		c.eventsDropped.Store(0)
+		c.conn = ConnectionView{
+			State:      "connected",
+			DeviceKey:  key,
+			DeviceName: target.Name,
+			Endpoint:   target.Endpoint,
+			SessionID:  sess.SessionID(),
+		}
+		c.lastError = ""
+		c.mu.Unlock()
+		c.emit()
+		c.log.Infof("connected to %q at %s (session %s)", target.Name, target.Endpoint, sess.SessionID())
+		if err := c.store.Touch(target.Fingerprint, target.Name, target.Endpoint, time.Now()); err != nil {
+			c.log.Warnf("update peer endpoint: %v", err)
+		}
+
+		select {
+		case <-ctx.Done():
+			c.mu.Lock()
+			if c.sess == sess {
+				c.sess = nil
+			}
+			c.mu.Unlock()
+			_ = sess.Close()
+			return
+		case <-sess.Done():
+			c.stopControlForSession(sess)
+			c.mu.Lock()
+			if c.connDone == done && c.sess == sess {
+				c.sess = nil
+				c.conn.State = "reconnecting"
+				c.conn.SessionID = ""
+				c.conn.LatencyMs = 0
+				err := sess.Err()
+				if err == nil {
+					err = errors.New("session closed")
+				}
+				c.conn.LastError = err.Error()
+			}
+			c.mu.Unlock()
+			c.emit()
+			if ctx.Err() != nil {
+				return
+			}
+			c.log.Warnf("session with %q ended: %v; reconnecting", target.Name, sess.Err())
+			continue
+		}
+	}
+}
+
+func fatalDialError(err error) bool {
+	var rej *sender.RejectedError
+	if errors.As(err, &rej) {
+		reason := strings.ToLower(rej.Reason)
+		if strings.Contains(reason, "untrusted") {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "fingerprint") {
+		return true
+	}
+	return false
+}
+
+func (c *Controller) updateConn(done chan struct{}, fn func(*ConnectionView)) bool {
+	c.mu.Lock()
+	if c.connDone != done {
+		c.mu.Unlock()
+		return false
+	}
+	fn(&c.conn)
+	c.mu.Unlock()
+	c.emit()
+	return true
+}
+
+// StartControl begins capturing local input and forwarding it to the connected
+// receiver.
+func (c *Controller) StartControl() error {
+	c.controlMu.Lock()
+	defer c.controlMu.Unlock()
+
+	c.mu.Lock()
+	sess := c.sess
+	if sess == nil || c.conn.State != "connected" {
+		state := c.conn.State
+		c.mu.Unlock()
+		if state == "reconnecting" || state == "connecting" {
+			return errors.New("正在连接设备，请稍候")
+		}
+		return errors.New("尚未连接设备")
+	}
+	if c.capturing {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
+	perms := capture.CheckPermissions()
+	if !perms.Ready() {
+		msg := "缺少辅助功能或输入监控权限，请在权限面板中授权后重试"
+		c.mu.Lock()
+		c.permissions = perms
+		c.captureErr = msg
+		c.lastError = msg
+		c.mu.Unlock()
+		c.emit()
+		c.log.Warnf("cannot start control: %s", msg)
+		return errors.New(msg)
+	}
+
+	ch := make(chan protocol.InputEvent, inputQueueSize)
+	handler := func(ev protocol.InputEvent) {
+		select {
+		case ch <- ev:
+			return
+		default:
+		}
+		if ev.Kind == protocol.KindMouseMove || ev.Kind == protocol.KindScroll {
+			c.eventsDropped.Add(1)
+			return
+		}
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- ev:
+		default:
+			c.eventsDropped.Add(1)
+		}
+	}
+
+	tap, err := capture.StartTap(handler)
+	if err != nil {
+		msg := err.Error()
+		c.mu.Lock()
+		c.permissions = capture.CheckPermissions()
+		c.captureErr = msg
+		c.lastError = msg
+		c.mu.Unlock()
+		c.emit()
+		c.log.Errorf("start event tap: %v", err)
+		return err
+	}
+
+	if err := sess.SetActive(true); err != nil {
+		tap.Stop()
+		msg := "激活远程控制失败：" + err.Error()
+		c.mu.Lock()
+		if c.sess == sess {
+			c.lastError = msg
+		}
+		c.mu.Unlock()
+		c.emit()
+		c.log.Warnf("%s", msg)
+		return errors.New(msg)
+	}
+	tap.LockCursor()
+
+	pumpCtx, pumpCancel := context.WithCancel(c.ctx)
+	c.mu.Lock()
+	if c.sess != sess || c.conn.State != "connected" {
+		c.mu.Unlock()
+		tap.Stop()
+		_ = sess.SetActive(false)
+		pumpCancel()
+		return errors.New("连接已断开")
+	}
+	c.capturing = true
+	c.activeSess = sess
+	c.inputCh = ch
+	c.pumpCancel = pumpCancel
+	c.tap = tap
+	c.conn.State = "controlling"
+	c.lastError = ""
+	c.mu.Unlock()
+	c.emit()
+	c.log.Infof("remote control started: capturing input for %q", c.conn.DeviceName)
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.inputPump(pumpCtx, sess, ch)
+	}()
+	return nil
+}
+
+// StopControl stops capturing input, restores the local cursor and tells the
+// receiver to release any pressed keys.
+func (c *Controller) StopControl() error {
+	c.controlMu.Lock()
+	defer c.controlMu.Unlock()
+	return c.stopControlLocked(true)
+}
+
+func (c *Controller) stopControlForSession(sess *sender.Session) {
+	c.controlMu.Lock()
+	defer c.controlMu.Unlock()
+	c.mu.Lock()
+	active := c.activeSess == sess || c.capturing
+	c.mu.Unlock()
+	if active {
+		_ = c.stopControlLocked(false)
+	}
+}
+
+func (c *Controller) stopControlLocked(deactivate bool) error {
+	c.mu.Lock()
+	tap := c.tap
+	pumpCancel := c.pumpCancel
+	ch := c.inputCh
+	sess := c.activeSess
+	was := c.capturing || tap != nil
+	c.capturing = false
+	c.tap = nil
+	c.pumpCancel = nil
+	c.inputCh = nil
+	c.activeSess = nil
+	if c.conn.State == "controlling" {
+		c.conn.State = "connected"
+	}
+	deviceName := c.conn.DeviceName
+	c.mu.Unlock()
+
+	if tap != nil {
+		tap.Stop()
+	}
+	if pumpCancel != nil {
+		pumpCancel()
+	}
+	if ch != nil {
+		for draining := true; draining; {
+			select {
+			case <-ch:
+			default:
+				draining = false
+			}
+		}
+	}
+	if deactivate && sess != nil {
+		if err := sess.SetActive(false); err != nil {
+			c.log.Warnf("release receiver input: %v", err)
+		}
+	}
+	if was {
+		c.log.Infof("remote control stopped for %q", deviceName)
+		c.emit()
+	}
+	return nil
+}
+
+func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-chan protocol.InputEvent) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-ch:
+			if isReleaseChord(ev) {
+				c.log.Infof("release hotkey pressed (%s)", shortcutRelease)
+				go func() { _ = c.StopControl() }()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ch:
+					}
+				}
+			}
+			if err := sess.SendInput(ev); err != nil {
+				c.log.Warnf("send input: %v", err)
+				go func() { _ = c.StopControl() }()
+				return
+			}
+			c.eventsSent.Add(1)
+		}
+	}
+}
+
+func isReleaseChord(ev protocol.InputEvent) bool {
+	if ev.Kind != protocol.KindKeyDown {
+		return false
+	}
+	if !ev.Mods.Has(protocol.ModCtrl) || !ev.Mods.Has(protocol.ModAlt) {
+		return false
+	}
+	code := protocol.Key(ev.Code)
+	return code == protocol.KeySpace || code == protocol.KeyEscape
+}
+
+// ToggleControl starts control when connected or stops it when active.
+func (c *Controller) ToggleControl() error {
+	c.mu.Lock()
+	state := c.conn.State
+	c.mu.Unlock()
+	switch state {
+	case "controlling":
+		return c.StopControl()
+	case "connected":
+		return c.StartControl()
+	case "connecting", "reconnecting":
+		return errors.New("正在连接设备，请稍候")
+	default:
+		return errors.New("尚未连接设备")
+	}
+}
+
+func discoverySeen(d discovery.Device) time.Time {
+	if d.LastSeen == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, d.LastSeen)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+func (c *Controller) onDiscovered(dev discovery.Device) {
+	if dev.Role != "" && dev.Role != protocol.RoleReceiver {
+		return
+	}
+	if dev.DeviceID == c.deviceID {
+		return
+	}
+	now := time.Now().UTC()
+	dev.LastSeen = now.Format(time.RFC3339Nano)
+	c.mu.Lock()
+	prev, existed := c.discovered[dev.DeviceID]
+	c.discovered[dev.DeviceID] = dev
+	c.rebuildDevicesLocked()
+	firstTime := !existed || prev.Endpoint != dev.Endpoint || prev.Name != dev.Name
+	c.mu.Unlock()
+	if firstTime {
+		c.log.Infof("discovered receiver %q at %s", dev.Name, dev.Endpoint)
+	}
+	c.emit()
+}
+
+func (c *Controller) statsLoop(ctx context.Context) {
+	ticker := time.NewTicker(statsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.mu.Lock()
+			changed := c.refreshOnlineLocked()
+			if c.sess != nil {
+				lat := c.sess.Latency()
+				ms := float64(lat.Microseconds()) / 1000.0
+				if c.conn.LatencyMs != ms {
+					c.conn.LatencyMs = ms
+					changed = true
+				}
+				if sent := c.eventsSent.Load(); c.conn.EventsSent != sent {
+					c.conn.EventsSent = sent
+					changed = true
+				}
+				if dropped := c.eventsDropped.Load(); c.conn.EventsDropped != dropped {
+					c.conn.EventsDropped = dropped
+					changed = true
+				}
+			}
+			c.mu.Unlock()
+			if changed {
+				c.emit()
+			}
+		}
+	}
+}
+
+// refreshOnlineLocked recomputes every device's online flag as the discovery
+// cache ages out and reports whether anything changed.
+func (c *Controller) refreshOnlineLocked() bool {
+	now := time.Now()
+	changed := false
+	for i := range c.devices {
+		d := &c.devices[i]
+		if !d.Online {
+			continue
+		}
+		var last time.Time
+		if d.LastSeen > 0 {
+			last = time.UnixMilli(d.LastSeen)
+		}
+		if now.Sub(last) > onlineWindow {
+			d.Online = false
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (c *Controller) permissionLoop(ctx context.Context) {
+	ticker := time.NewTicker(permissionPoll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p := capture.CheckPermissions()
+			c.mu.Lock()
+			before := c.permissions
+			if p == before {
+				c.mu.Unlock()
+				continue
+			}
+			c.permissions = p
+			if p.Ready() && c.captureErr != "" {
+				c.captureErr = ""
+			}
+			c.mu.Unlock()
+			c.emit()
+			if p.Ready() != before.Ready() {
+				if p.Ready() {
+					c.log.Infof("capture permissions granted")
+				} else {
+					c.log.Warnf("capture permissions incomplete: accessibility=%v inputMonitoring=%v", p.Accessibility, p.ListenEvents)
+				}
+			}
+		}
+	}
+}
+
+func (c *Controller) onLogLine(line string) {
+	entry := parseLogLine(line)
+	c.logsMu.Lock()
+	if len(c.logs) >= maxLogLines {
+		copy(c.logs, c.logs[len(c.logs)-maxLogLines+1:])
+		c.logs = c.logs[:maxLogLines-1]
+	}
+	c.logs = append(c.logs, entry)
+	c.logsMu.Unlock()
+	c.emit()
+}
+
+func parseLogLine(line string) LogLine {
+	line = strings.TrimRight(line, "\r\n")
+	rest := line
+	entry := LogLine{}
+	// Logger format: "2006-01-02 15:04:05.000 [LEVEL] message"
+	if len(rest) > 25 && rest[4] == '-' && rest[7] == '-' && rest[10] == ' ' &&
+		rest[13] == ':' && rest[23] == ' ' && rest[24] == '[' {
+		if closeIdx := strings.Index(rest[25:], "]"); closeIdx > 0 {
+			entry.Time = rest[:23]
+			entry.Level = rest[25 : 25+closeIdx]
+			rest = strings.TrimSpace(rest[25+closeIdx+1:])
+		}
+	}
+	if entry.Level == "" {
+		entry.Level = "INFO"
+	}
+	entry.Message = rest
+	return entry
+}
+
+func (c *Controller) snapshot() AppState {
+	c.mu.Lock()
+	devices := make([]DeviceView, len(c.devices))
+	copy(devices, c.devices)
+	state := AppState{
+		DeviceName:  c.deviceName,
+		DeviceID:    c.deviceID,
+		Fingerprint: c.fingerprint,
+		Version:     protocol.AppVersion,
+		DataDir:     c.dataDir,
+		Permissions: c.permissionsLocked(),
+		Devices:     devices,
+		Connection:  c.conn,
+		Pairing:     c.pairing,
+		Shortcuts: ShortcutInfo{
+			Toggle:  shortcutToggle,
+			Release: shortcutRelease,
+		},
+		LastError: c.lastError,
+	}
+	c.mu.Unlock()
+
+	c.logsMu.Lock()
+	logs := make([]LogLine, len(c.logs))
+	copy(logs, c.logs)
+	c.logsMu.Unlock()
+	state.Logs = logs
+	return state
+}
+
+func (c *Controller) emit() {
+	_ = Status.Broadcast(c.snapshot())
+}
+
+func shortFP(fp string) string {
+	if len(fp) > 12 {
+		return fp[:12]
+	}
+	return fp
+}
+
+func (c *Controller) findDeviceLocked(key string) (DeviceView, bool) {
+	for _, d := range c.devices {
+		if d.Key == key {
+			return d, true
+		}
+	}
+	return DeviceView{}, false
+}
+
+func (c *Controller) removeManualLocked(ep string) bool {
+	for i, existing := range c.manual {
+		if existing == ep {
+			c.manual = append(c.manual[:i], c.manual[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// rebuildDevicesLocked merges trusted peers, manual addresses and mDNS
+// discoveries into the roster shown by the UI.
+func (c *Controller) rebuildDevicesLocked() {
+	now := time.Now()
+	isOnline := func(d discovery.Device) bool {
+		return now.Sub(discoverySeen(d)) <= onlineWindow
+	}
+
+	discByFP := make(map[string]discovery.Device)
+	discByEndpoint := make(map[string]discovery.Device)
+	for _, d := range c.discovered {
+		if fp, err := identity.NormalizeFingerprint(d.Fingerprint); err == nil {
+			if cur, ok := discByFP[fp]; !ok || discoverySeen(d).After(discoverySeen(cur)) {
+				discByFP[fp] = d
+			}
+		}
+		if d.Endpoint != "" {
+			if cur, ok := discByEndpoint[d.Endpoint]; !ok || discoverySeen(d).After(discoverySeen(cur)) {
+				discByEndpoint[d.Endpoint] = d
+			}
+		}
+	}
+
+	devices := make([]DeviceView, 0, len(c.manual)+len(c.discovered))
+	claimedFP := make(map[string]bool)
+	claimedID := make(map[string]bool)
+	claimedEndpoint := make(map[string]bool)
+
+	// 1. Trusted peers from the trust store, enriched by live mDNS entries.
+	for _, peer := range c.store.List() {
+		fp, err := identity.NormalizeFingerprint(peer.Fingerprint)
+		if err != nil {
+			continue
+		}
+		view := DeviceView{
+			Key:         fp,
+			Name:        peer.Name,
+			DeviceID:    peer.DeviceID,
+			Fingerprint: fp,
+			Endpoint:    peer.Endpoint,
+			Role:        peer.Role,
+			Source:      "trusted",
+			Trusted:     true,
+		}
+		if view.Name == "" {
+			view.Name = "已配对设备"
+		}
+		if view.Role == "" {
+			view.Role = protocol.RoleReceiver
+		}
+		if d, ok := discByFP[fp]; ok {
+			view.Online = isOnline(d)
+			view.LastSeen = discoverySeen(d).UnixMilli()
+			if d.Endpoint != "" {
+				view.Endpoint = d.Endpoint
+			}
+			if d.Name != "" {
+				view.Name = d.Name
+			}
+		} else if !peer.LastSeen.IsZero() {
+			view.LastSeen = peer.LastSeen.UnixMilli()
+		}
+		devices = append(devices, view)
+		claimedFP[fp] = true
+		if view.DeviceID != "" {
+			claimedID[view.DeviceID] = true
+		}
+		if view.Endpoint != "" {
+			claimedEndpoint[view.Endpoint] = true
+		}
+		if peer.Endpoint != "" {
+			claimedEndpoint[peer.Endpoint] = true
+		}
+	}
+
+	// 2. Manual addresses, enriched when mDNS also sees the same endpoint.
+	for _, ep := range c.manual {
+		if claimedEndpoint[ep] {
+			continue
+		}
+		d, discovered := discByEndpoint[ep]
+		fp := ""
+		if discovered {
+			if normalized, err := identity.NormalizeFingerprint(d.Fingerprint); err == nil {
+				fp = normalized
+			}
+		}
+		if fp != "" && claimedFP[fp] {
+			continue
+		}
+		view := DeviceView{
+			Key:      "manual:" + ep,
+			Name:     ep,
+			Endpoint: ep,
+			Role:     protocol.RoleReceiver,
+			Source:   "manual",
+		}
+		if discovered {
+			view.Name = d.Name
+			view.DeviceID = d.DeviceID
+			view.Fingerprint = fp
+			view.Online = isOnline(d)
+			view.LastSeen = discoverySeen(d).UnixMilli()
+		}
+		if view.Fingerprint != "" && c.store.IsTrusted(view.Fingerprint) {
+			continue
+		}
+		devices = append(devices, view)
+		claimedEndpoint[ep] = true
+		if fp != "" {
+			claimedFP[fp] = true
+		}
+		if view.DeviceID != "" {
+			claimedID[view.DeviceID] = true
+		}
+	}
+
+	// 3. Remaining mDNS discoveries.
+	for _, d := range c.discovered {
+		if d.Role != protocol.RoleReceiver {
+			continue
+		}
+		if claimedEndpoint[d.Endpoint] {
+			continue
+		}
+		fp := ""
+		if normalized, err := identity.NormalizeFingerprint(d.Fingerprint); err == nil {
+			fp = normalized
+		}
+		if claimedFP[fp] || claimedID[d.DeviceID] {
+			continue
+		}
+		view := DeviceView{
+			Key:         "mdns:" + d.DeviceID,
+			Name:        d.Name,
+			DeviceID:    d.DeviceID,
+			Fingerprint: fp,
+			Endpoint:    d.Endpoint,
+			Role:        protocol.RoleReceiver,
+			Source:      "mdns",
+			Online:      isOnline(d),
+			LastSeen:    discoverySeen(d).UnixMilli(),
+		}
+		if view.Name == "" {
+			view.Name = "未命名设备"
+		}
+		devices = append(devices, view)
+		claimedEndpoint[d.Endpoint] = true
+		if fp != "" {
+			claimedFP[fp] = true
+		}
+		claimedID[d.DeviceID] = true
+	}
+
+	rank := map[string]int{"trusted": 0, "manual": 1, "mdns": 2}
+	sort.SliceStable(devices, func(i, j int) bool {
+		a, b := devices[i], devices[j]
+		if rank[a.Source] != rank[b.Source] {
+			return rank[a.Source] < rank[b.Source]
+		}
+		if a.Online != b.Online {
+			return a.Online
+		}
+		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+	})
+	c.devices = devices
+}
+
+func (c *Controller) loadManual() {
+	data, err := os.ReadFile(c.manualPath)
+	if err != nil {
+		return
+	}
+	var mf manualFile
+	if err := json.Unmarshal(data, &mf); err != nil {
+		return
+	}
+	seen := make(map[string]bool)
+	for _, raw := range mf.Endpoints {
+		ep, err := normalizeEndpoint(raw)
+		if err != nil || seen[ep] {
+			continue
+		}
+		seen[ep] = true
+		c.manual = append(c.manual, ep)
+	}
+}
+
+func (c *Controller) saveManualLocked() error {
+	mf := manualFile{Endpoints: append([]string{}, c.manual...)}
+	data, err := json.MarshalIndent(mf, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return writeFileAtomic(c.manualPath, data, 0o600)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// normalizeEndpoint accepts host, host:port, [v6]:port and bare IPv6 literals,
+// defaulting to the LanInput port when none is given.
+func normalizeEndpoint(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("请输入接收端地址，例如 192.168.1.20:42051")
+	}
+	s = strings.TrimPrefix(s, "tcp://")
+	if strings.ContainsAny(s, " \t\r\n/\\") {
+		return "", fmt.Errorf("地址格式无效：%q", raw)
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		if _, perr := netip.ParseAddr(s); perr == nil {
+			host, port = s, ""
+		} else if strings.Contains(s, ":") {
+			return "", fmt.Errorf("地址格式无效：%q，示例 192.168.1.20:%d", raw, protocol.DefaultPort)
+		} else {
+			host, port = s, ""
+		}
+	}
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" {
+		return "", fmt.Errorf("地址缺少主机名或 IP：%q", raw)
+	}
+	if strings.ContainsAny(host, " \t\r\n") {
+		return "", fmt.Errorf("地址格式无效：%q", raw)
+	}
+	if port == "" {
+		port = strconv.Itoa(protocol.DefaultPort)
+	} else {
+		n, perr := strconv.Atoi(port)
+		if perr != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("端口无效：%q", port)
+		}
+	}
+	return net.JoinHostPort(host, port), nil
+}

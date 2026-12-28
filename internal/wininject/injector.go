@@ -1,0 +1,388 @@
+package wininject
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"sync"
+	"time"
+	"unicode/utf16"
+
+	"laninput/internal/protocol"
+)
+
+// ErrUnsupported is returned on platforms without a Windows injection sink.
+var ErrUnsupported = errors.New("wininject: not supported on this platform")
+
+// ErrClosed is returned after Close has been called.
+var ErrClosed = errors.New("wininject: injector closed")
+
+// ErrNotActive is returned when an event is injected while the injector is
+// inactive. Input events arriving in that state are dropped, not queued.
+var ErrNotActive = errors.New("wininject: not active")
+
+// Config controls injection behaviour.
+type Config struct {
+	// MetaAsCtrl maps Command (Meta) to the Windows Control key. When false,
+	// Command drives the Windows key instead.
+	MetaAsCtrl bool
+	// Logf receives operational messages such as desktop switches. May be nil.
+	Logf func(format string, args ...any)
+}
+
+// sink is the platform-specific backend. All methods are called on the
+// dedicated worker goroutine, which is locked to one OS thread.
+type sink interface {
+	key(vk uint16, extended bool, up bool) error
+	unicode(units []uint16, up bool) error
+	mouseMove(dx, dy int32) error
+	mouseButton(button uint16, down bool) error
+	scroll(dx, dy int32) error
+	// tick re-checks the input desktop and switches this thread onto it.
+	tick()
+}
+
+// Injector serializes input injection onto one OS thread so key state,
+// modifiers and the thread desktop stay consistent.
+type Injector struct {
+	cmds      chan command
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+type cmdKind uint8
+
+const (
+	cmdInject cmdKind = iota
+	cmdSetActive
+	cmdReleaseAll
+)
+
+type command struct {
+	kind   cmdKind
+	ev     protocol.InputEvent
+	active bool
+	reply  chan error
+}
+
+// New creates and starts an injector backed by the platform sink. On
+// non-Windows platforms the injector starts but every injection call returns
+// ErrUnsupported.
+func New(cfg Config) (*Injector, error) {
+	return newWithSink(cfg, newPlatformSink(cfg)), nil
+}
+
+func newWithSink(cfg Config, sk sink) *Injector {
+	inj := &Injector{
+		cmds: make(chan command),
+		stop: make(chan struct{}),
+		done: make(chan struct{}),
+	}
+	go inj.worker(cfg, sk)
+	return inj
+}
+
+func (inj *Injector) worker(cfg Config, sk sink) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(inj.done)
+
+	st := newState(cfg, sk)
+	sk.tick()
+	ticker := time.NewTicker(desktopPollInterval)
+	defer ticker.Stop()
+
+	for {
+		// Re-check the desktop between commands even under continuous input.
+		select {
+		case <-ticker.C:
+			sk.tick()
+		default:
+		}
+		select {
+		case c := <-inj.cmds:
+			var err error
+			switch c.kind {
+			case cmdInject:
+				err = st.inject(c.ev)
+			case cmdSetActive:
+				err = st.setActive(c.active)
+			case cmdReleaseAll:
+				err = st.releaseAll()
+			}
+			c.reply <- err
+		case <-ticker.C:
+			sk.tick()
+		case <-inj.stop:
+			// Let go of every key and button before the process/helper exits.
+			_ = st.releaseAll()
+			return
+		}
+	}
+}
+
+func (inj *Injector) call(c command) error {
+	c.reply = make(chan error, 1)
+	select {
+	case inj.cmds <- c:
+	case <-inj.stop:
+		return ErrClosed
+	}
+	select {
+	case err := <-c.reply:
+		return err
+	case <-inj.stop:
+		return ErrClosed
+	}
+}
+
+// Inject sends one input event to the active desktop. Events received while
+// the injector is inactive are ignored.
+func (inj *Injector) Inject(ev protocol.InputEvent) error {
+	return inj.call(command{kind: cmdInject, ev: ev})
+}
+
+// SetActive controls whether events are injected. Deactivating releases all
+// held keys, modifiers and mouse buttons immediately.
+func (inj *Injector) SetActive(active bool) error {
+	return inj.call(command{kind: cmdSetActive, active: active})
+}
+
+// ReleaseAll releases every key, modifier and mouse button the injector may
+// still be holding.
+func (inj *Injector) ReleaseAll() error {
+	return inj.call(command{kind: cmdReleaseAll})
+}
+
+// Close releases held input, stops the worker and waits for it to exit.
+// Close is idempotent.
+func (inj *Injector) Close() error {
+	inj.closeOnce.Do(func() { close(inj.stop) })
+	<-inj.done
+	return nil
+}
+
+// state is owned exclusively by the worker goroutine.
+type state struct {
+	cfg    Config
+	sk     sink
+	active bool
+
+	// modsHeld counts how many source keys currently hold each Windows
+	// modifier virtual key. Command and Control can collapse onto the same
+	// Windows key, so the key is released only when the count returns to zero.
+	modsHeld map[uint16]int
+	// keysHeld remembers non-modifier virtual keys pressed through the
+	// shortcut/physical path and whether they need the extended flag.
+	keysHeld map[uint16]bool
+	// buttonsHeld is a bitmask indexed by protocol button id.
+	buttonsHeld uint8
+
+	moveX, moveY     float64
+	scrollX, scrollY float64
+}
+
+func newState(cfg Config, sk sink) *state {
+	return &state{
+		cfg:      cfg,
+		sk:       sk,
+		modsHeld: make(map[uint16]int),
+		keysHeld: make(map[uint16]bool),
+	}
+}
+
+func (s *state) inject(e protocol.InputEvent) error {
+	if !s.active {
+		return nil
+	}
+	switch e.Kind {
+	case protocol.KindKeyDown:
+		return s.keyDown(e)
+	case protocol.KindKeyUp:
+		return s.keyUp(e)
+	case protocol.KindMouseMove:
+		return s.mouseMove(e)
+	case protocol.KindMouseDown:
+		return s.mouseButton(e.Code, true)
+	case protocol.KindMouseUp:
+		return s.mouseButton(e.Code, false)
+	case protocol.KindScroll:
+		return s.scroll(e)
+	default:
+		return nil
+	}
+}
+
+func (s *state) setActive(active bool) error {
+	if active {
+		s.active = true
+		return nil
+	}
+	s.active = false
+	return s.releaseAll()
+}
+
+func (s *state) releaseAll() error {
+	var firstErr error
+	keep := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// Order: ordinary keys, then modifiers, then mouse buttons.
+	for vk, ext := range s.keysHeld {
+		keep(s.sk.key(vk, ext, true))
+	}
+	clear(s.keysHeld)
+	for vk := range s.modsHeld {
+		keep(s.sk.key(vk, modifierExtended(vk), true))
+	}
+	clear(s.modsHeld)
+	for btn := uint16(0); btn <= protocol.ButtonForward; btn++ {
+		if s.buttonsHeld&(1<<btn) != 0 {
+			keep(s.sk.mouseButton(btn, false))
+		}
+	}
+	s.buttonsHeld = 0
+	s.moveX, s.moveY = 0, 0
+	s.scrollX, s.scrollY = 0, 0
+	return firstErr
+}
+
+// modifierExtended reports whether a Windows modifier virtual key needs the
+// extended-key flag when injected. Left/right modifiers are never extended;
+// the Windows key is.
+func modifierExtended(vk uint16) bool { return vk == vkLWin || vk == vkRWin }
+
+func (s *state) keyDown(e protocol.InputEvent) error {
+	k := protocol.Key(e.Code)
+	if k.IsModifier() {
+		m, ok := modifierFor(k, s.cfg.MetaAsCtrl)
+		if !ok {
+			return nil // Fn has no Windows equivalent.
+		}
+		if s.modsHeld[m.vk] == 0 {
+			if err := s.sk.key(m.vk, modifierExtended(m.vk), false); err != nil {
+				return err
+			}
+		}
+		s.modsHeld[m.vk]++
+		return nil
+	}
+
+	shortcut := e.Mods.Has(protocol.ModCtrl) || e.Mods.Has(protocol.ModAlt) || e.Mods.Has(protocol.ModMeta)
+	if !shortcut && e.Text != "" {
+		units := utf16.Encode([]rune(e.Text))
+		if len(units) == 0 {
+			return nil
+		}
+		// KEYEVENTF_UNICODE bypasses the Windows keyboard layout entirely.
+		if err := s.sk.unicode(units, false); err != nil {
+			return err
+		}
+		return s.sk.unicode(units, true)
+	}
+
+	vk, ext, ok := virtualKey(k)
+	if !ok {
+		return nil
+	}
+	s.keysHeld[vk] = ext
+	return s.sk.key(vk, ext, false)
+}
+
+func (s *state) keyUp(e protocol.InputEvent) error {
+	k := protocol.Key(e.Code)
+	if k.IsModifier() {
+		m, ok := modifierFor(k, s.cfg.MetaAsCtrl)
+		if !ok {
+			return nil
+		}
+		n := s.modsHeld[m.vk]
+		if n == 0 {
+			return nil
+		}
+		if n > 1 {
+			s.modsHeld[m.vk] = n - 1
+			return nil
+		}
+		delete(s.modsHeld, m.vk)
+		return s.sk.key(m.vk, modifierExtended(m.vk), true)
+	}
+	vk, _, ok := virtualKey(k)
+	if !ok {
+		return nil
+	}
+	ext, held := s.keysHeld[vk]
+	if !held {
+		// The key was delivered as text (or never pressed); nothing to release.
+		return nil
+	}
+	delete(s.keysHeld, vk)
+	return s.sk.key(vk, ext, true)
+}
+
+func (s *state) mouseMove(e protocol.InputEvent) error {
+	s.moveX += float64(e.X)
+	s.moveY += float64(e.Y)
+	dxf, dyf := math.Trunc(s.moveX), math.Trunc(s.moveY)
+	if dxf == 0 && dyf == 0 {
+		return nil
+	}
+	s.moveX -= dxf
+	s.moveY -= dyf
+	dx, dy := clampInt32(dxf), clampInt32(dyf)
+	if dx == 0 && dy == 0 {
+		return nil
+	}
+	return s.sk.mouseMove(dx, dy)
+}
+
+func (s *state) mouseButton(button uint16, down bool) error {
+	if button > protocol.ButtonForward {
+		return fmt.Errorf("wininject: invalid mouse button %d", button)
+	}
+	bit := uint8(1) << button
+	if down {
+		s.buttonsHeld |= bit
+	} else {
+		s.buttonsHeld &^= bit
+	}
+	return s.sk.mouseButton(button, down)
+}
+
+func (s *state) scroll(e protocol.InputEvent) error {
+	// Scroll deltas arrive in detents (one notch of a mouse wheel; trackpads
+	// produce fractional detents). Windows expects 120 units per detent.
+	s.scrollX += float64(e.X)
+	s.scrollY += float64(e.Y)
+	dxf := math.Round(s.scrollX * windowsWheelDelta)
+	dyf := math.Round(s.scrollY * windowsWheelDelta)
+	dx, dy := clampInt32(dxf), clampInt32(dyf)
+	if dx == 0 && dy == 0 {
+		return nil
+	}
+	s.scrollX -= float64(dxf) / windowsWheelDelta
+	s.scrollY -= float64(dyf) / windowsWheelDelta
+	return s.sk.scroll(dx, dy)
+}
+
+const (
+	windowsWheelDelta   = 120.0
+	desktopPollInterval = 250 * time.Millisecond
+)
+
+func clampInt32(f float64) int32 {
+	if math.IsNaN(f) {
+		return 0
+	}
+	if f > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if f < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(f)
+}

@@ -1,0 +1,378 @@
+package sender_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"laninput/internal/identity"
+	"laninput/internal/logging"
+	"laninput/internal/protocol"
+	"laninput/internal/receiver"
+	"laninput/internal/sender"
+	"laninput/internal/trust"
+)
+
+type recInjector struct {
+	mu         sync.Mutex
+	active     bool
+	activeLog  []bool
+	events     []protocol.InputEvent
+	releases   int
+	injectCall int
+}
+
+func (r *recInjector) SetActive(active bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.active = active
+	r.activeLog = append(r.activeLog, active)
+	return nil
+}
+
+func (r *recInjector) Inject(ev protocol.InputEvent) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.injectCall++
+	if !r.active {
+		return errors.New("inject called while inactive")
+	}
+	r.events = append(r.events, ev)
+	return nil
+}
+
+func (r *recInjector) ReleaseAll() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.releases++
+	r.active = false
+	return nil
+}
+
+func (r *recInjector) snapshot() (events []protocol.InputEvent, active bool, releases, injectCalls int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]protocol.InputEvent(nil), r.events...), r.active, r.releases, r.injectCall
+}
+
+func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func newTestServer(t *testing.T, allowPairing bool) (*receiver.Server, *trust.Store, *recInjector, *identity.Identity, string) {
+	t.Helper()
+	dir := t.TempDir()
+	serverID, err := identity.LoadOrCreate(filepath.Join(dir, "receiver-identity.json"), "Test Windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTrust, err := trust.Load(filepath.Join(dir, "receiver-peers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &recInjector{}
+	srv := receiver.New(serverID, serverTrust, rec, receiver.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		AllowPairing: allowPairing,
+	}, logging.NewMemory(nil))
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv, serverTrust, rec, serverID, srv.Addr()
+}
+
+type pairOutcome struct {
+	peer trust.Peer
+	err  error
+}
+
+// runPair starts sender.Pair in a goroutine and returns the sender-side code
+// channel, a channel to deliver the sender's decision, and the result channel.
+func runPair(t *testing.T, sid *identity.Identity, endpoint string) (codeCh chan string, decideCh chan bool, resultCh chan pairOutcome, cancel context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	codeCh = make(chan string, 1)
+	decideCh = make(chan bool, 1)
+	resultCh = make(chan pairOutcome, 1)
+	go func() {
+		peer, err := sender.Pair(ctx, sid, endpoint, sender.PairCallbacks{
+			OnChallenge: func(ctx context.Context, code string, peer protocol.DeviceInfo) (bool, error) {
+				codeCh <- code
+				select {
+				case ok := <-decideCh:
+					return ok, nil
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
+			},
+		}, logging.NewMemory(nil))
+		resultCh <- pairOutcome{peer: peer, err: err}
+	}()
+	return codeCh, decideCh, resultCh, cancel
+}
+
+func TestPairTrustAndInputSession(t *testing.T) {
+	srv, serverTrust, rec, serverID, endpoint := newTestServer(t, true)
+	dir := t.TempDir()
+	senderID, _ := identity.LoadOrCreate(filepath.Join(dir, "sender-identity.json"), "Test Mac")
+	senderTrust, _ := trust.Load(filepath.Join(dir, "sender-peers.json"))
+
+	// --- Pairing: both sides must see the same 6-digit code and approve. ---
+	codeCh, decideCh, resultCh, cancel := runPair(t, senderID, endpoint)
+	defer cancel()
+	var senderCode string
+	select {
+	case senderCode = <-codeCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sender did not receive pairing challenge")
+	}
+	var pending receiver.PairingRequest
+	waitFor(t, "receiver pending pairing", 3*time.Second, func() bool {
+		st := srv.Status()
+		if len(st.Pending) == 1 {
+			pending = st.Pending[0]
+			return true
+		}
+		return false
+	})
+	if pending.Code != senderCode || len(senderCode) != 6 {
+		t.Fatalf("code mismatch: sender %q receiver %q", senderCode, pending.Code)
+	}
+	if pending.PeerFingerprint != senderID.Fingerprint() || pending.PeerName != "Test Mac" {
+		t.Fatalf("pending = %+v", pending)
+	}
+	if err := srv.ApprovePairing(pending.ID, true); err != nil {
+		t.Fatalf("ApprovePairing: %v", err)
+	}
+	decideCh <- true
+	var out pairOutcome
+	select {
+	case out = <-resultCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pairing did not complete")
+	}
+	if out.err != nil {
+		t.Fatalf("Pair: %v", out.err)
+	}
+	if out.peer.Fingerprint != serverID.Fingerprint() || out.peer.Endpoint != endpoint || out.peer.Name != "Test Windows" {
+		t.Fatalf("paired peer = %+v", out.peer)
+	}
+	if err := senderTrust.Add(out.peer); err != nil {
+		t.Fatal(err)
+	}
+	if !serverTrust.IsTrusted(senderID.Fingerprint()) || !senderTrust.IsTrusted(serverID.Fingerprint()) {
+		t.Fatal("trust stores were not updated on both sides")
+	}
+	waitFor(t, "pending cleared", time.Second, func() bool { return len(srv.Status().Pending) == 0 })
+
+	// --- Session establishment with pinned certificate. ---
+	ctx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDial()
+	sess, err := sender.Dial(ctx, senderID, sender.Target{Endpoint: endpoint, Fingerprint: out.peer.Fingerprint}, logging.NewMemory(nil))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer sess.Close()
+	waitFor(t, "active receiver session", 2*time.Second, func() bool {
+		st := srv.Status()
+		return st.Session != nil && st.Session.SessionID == sess.SessionID()
+	})
+
+	// Events sent before Control{active:true} must be ignored.
+	if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyA), Text: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if events, _, _, _ := rec.snapshot(); len(events) != 0 {
+		t.Fatalf("inactive session injected %d events", len(events))
+	}
+
+	if err := sess.SetActive(true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "receiver control active", 2*time.Second, func() bool {
+		st := srv.Status()
+		return st.Session != nil && st.Session.ControlActive
+	})
+
+	// A second session from the same trusted identity is rejected as busy.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	_, busyErr := sender.Dial(ctx2, senderID, sender.Target{Endpoint: endpoint, Fingerprint: out.peer.Fingerprint}, logging.NewMemory(nil))
+	cancel2()
+	var rej *sender.RejectedError
+	if !errors.As(busyErr, &rej) || !strings.Contains(rej.Reason, "busy") {
+		t.Fatalf("second session error = %v, want busy rejection", busyErr)
+	}
+
+	// Ordered input delivery.
+	want := []protocol.InputEvent{
+		{Kind: protocol.KindMouseMove, X: 5.5, Y: -2.25},
+		{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyA), Mods: protocol.ModShift, Text: "A"},
+		{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeyA), Mods: protocol.ModShift, Text: "A"},
+		{Kind: protocol.KindMouseDown, Code: protocol.ButtonLeft},
+		{Kind: protocol.KindMouseUp, Code: protocol.ButtonLeft},
+		{Kind: protocol.KindScroll, Flags: protocol.FlagPreciseScroll, X: 0.25, Y: -1.5},
+	}
+	for _, ev := range want {
+		if err := sess.SendInput(ev); err != nil {
+			t.Fatalf("SendInput: %v", err)
+		}
+	}
+	waitFor(t, "six injected events", 2*time.Second, func() bool {
+		events, _, _, _ := rec.snapshot()
+		return len(events) == len(want)
+	})
+	events, _, _, _ := rec.snapshot()
+	for i := range want {
+		// Seq 1 was consumed by the ignored pre-activation event.
+		if events[i].Seq != uint64(i+2) {
+			t.Fatalf("event %d seq = %d, want %d", i, events[i].Seq, i+2)
+		}
+		if events[i].Kind != want[i].Kind || events[i].Code != want[i].Code || events[i].X != want[i].X || events[i].Y != want[i].Y || events[i].Text != want[i].Text || events[i].Flags != want[i].Flags || events[i].Mods != want[i].Mods {
+			t.Fatalf("event %d = %+v, want %+v", i, events[i], want[i])
+		}
+	}
+	st := srv.Status()
+	if st.Session == nil || st.Session.EventsInjected != uint64(len(want)) || st.EventsInjected != uint64(len(want)) {
+		t.Fatalf("status counters = %+v", st.Session)
+	}
+
+	// Local pause kills input immediately and releases held keys. After resume,
+	// the sender must re-activate control.
+	srv.SetAcceptInput(false)
+	if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyB), Text: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if evs, active, releases, _ := rec.snapshot(); len(evs) != len(want) || active || releases == 0 {
+		t.Fatalf("pause: events=%d active=%v releases=%d", len(evs), active, releases)
+	}
+	if st := srv.Status(); st.AcceptInput || st.Session == nil || st.Session.ControlActive {
+		t.Fatalf("pause status = %+v", st)
+	}
+	srv.SetAcceptInput(true)
+	if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyB), Text: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if evs, _, _, _ := rec.snapshot(); len(evs) != len(want) {
+		t.Fatalf("event injected after resume without new Control: %d", len(evs))
+	}
+	if err := sess.SetActive(true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "control active again", 2*time.Second, func() bool {
+		st := srv.Status()
+		return st.Session != nil && st.Session.ControlActive
+	})
+	if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyB), Text: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "post-resume event", 2*time.Second, func() bool {
+		evs, _, _, _ := rec.snapshot()
+		return len(evs) == len(want)+1
+	})
+
+	// Heartbeat: the sender's Ping must be answered and produce a latency sample.
+	waitFor(t, "heartbeat latency sample", 4*time.Second, func() bool { return sess.Latency() > 0 })
+	if sess.Latency() > 2*time.Second {
+		t.Fatalf("unexpected latency %v", sess.Latency())
+	}
+
+	// Untrusted identity is rejected before any input can flow.
+	stranger, _ := identity.Generate("Stranger")
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 5*time.Second)
+	_, strangerErr := sender.Dial(ctx3, stranger, sender.Target{Endpoint: endpoint, Fingerprint: serverID.Fingerprint()}, logging.NewMemory(nil))
+	cancel3()
+	if !errors.As(strangerErr, &rej) || !strings.Contains(rej.Reason, "untrusted") {
+		t.Fatalf("untrusted dial error = %v", strangerErr)
+	}
+
+	// Closing the sender releases all keys on the receiver and frees the slot.
+	_ = sess.Close()
+	waitFor(t, "session cleanup and release", 2*time.Second, func() bool {
+		_, active, releases, _ := rec.snapshot()
+		return srv.Status().Session == nil && !active && releases >= 2
+	})
+}
+
+func TestPairingRejections(t *testing.T) {
+	srv, serverTrust, _, _, endpoint := newTestServer(t, true)
+	senderID, _ := identity.Generate("Rejected Mac")
+
+	// Sender declines.
+	_, decideCh, resultCh, cancel := runPair(t, senderID, endpoint)
+	<-time.After(100 * time.Millisecond)
+	decideCh <- false
+	select {
+	case out := <-resultCh:
+		if !errors.Is(out.err, sender.ErrPairingRejected) {
+			t.Fatalf("sender decline error = %v", out.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pairing did not end after sender decline")
+	}
+	cancel()
+	waitFor(t, "pending cleared after decline", 2*time.Second, func() bool { return len(srv.Status().Pending) == 0 })
+	if serverTrust.IsTrusted(senderID.Fingerprint()) {
+		t.Fatal("declined sender became trusted")
+	}
+
+	// Receiver declines.
+	codeCh, decideCh2, resultCh2, cancel2 := runPair(t, senderID, endpoint)
+	<-codeCh
+	var pending receiver.PairingRequest
+	waitFor(t, "pending for receiver decline", 2*time.Second, func() bool {
+		st := srv.Status()
+		if len(st.Pending) == 1 {
+			pending = st.Pending[0]
+			return true
+		}
+		return false
+	})
+	if err := srv.ApprovePairing(pending.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.ApprovePairing(pending.ID, false); err == nil {
+		t.Fatal("double decision should fail")
+	}
+	decideCh2 <- true
+	select {
+	case out := <-resultCh2:
+		if out.err == nil || !strings.Contains(out.err.Error(), "rejected on receiver") {
+			t.Fatalf("receiver decline error = %v", out.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pairing did not end after receiver decline")
+	}
+	cancel2()
+	if serverTrust.IsTrusted(senderID.Fingerprint()) {
+		t.Fatal("sender became trusted after receiver decline")
+	}
+
+	// Pairing disabled.
+	srv.SetAllowPairing(false)
+	_, _, resultCh3, cancel3 := runPair(t, senderID, endpoint)
+	select {
+	case out := <-resultCh3:
+		if out.err == nil || !strings.Contains(out.err.Error(), "pairing disabled") {
+			t.Fatalf("disabled pairing error = %v", out.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pairing disabled did not return")
+	}
+	cancel3()
+}
