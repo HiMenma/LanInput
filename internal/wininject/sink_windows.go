@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -20,7 +21,7 @@ const (
 
 	keyEventExtended = 0x0001
 	keyEventKeyUp    = 0x0002
-	keyEventUnicode  = 0x0004
+	keyEventScanCode = 0x0008
 
 	mouseEventMove     = 0x0001
 	mouseEventLeftDown = 0x0002
@@ -112,14 +113,23 @@ func (s *winSink) logOnce(format string, args ...any) {
 	s.logf("%s", msg)
 }
 
+var (
+	checkArchOnce sync.Once
+	checkArchErr  error
+)
+
 func checkInputArch() error {
-	if unsafe.Sizeof(uintptr(0)) != 8 {
-		return errors.New("wininject: only 64-bit Windows is supported")
-	}
-	if unsafe.Sizeof(winInput{}) != 40 || unsafe.Sizeof(winMouseInput{}) != 32 || unsafe.Sizeof(winKeybdInput{}) != 32 {
-		return errors.New("wininject: unexpected INPUT layout on this architecture")
-	}
-	return nil
+	checkArchOnce.Do(func() {
+		if unsafe.Sizeof(uintptr(0)) != 8 {
+			checkArchErr = errors.New("wininject: only 64-bit Windows is supported")
+			return
+		}
+		if unsafe.Sizeof(winInput{}) != 40 || unsafe.Sizeof(winMouseInput{}) != 32 || unsafe.Sizeof(winKeybdInput{}) != 32 {
+			checkArchErr = errors.New("wininject: unexpected INPUT layout on this architecture")
+			return
+		}
+	})
+	return checkArchErr
 }
 
 // openInputDesktop opens the currently active input desktop (Default,
@@ -265,17 +275,65 @@ func (s *winSink) key(vk uint16, extended bool, up bool) error {
 	return sendInputs([]winInput{makeKeyInput(vk, 0, flags)})
 }
 
-func (s *winSink) unicode(units []uint16, up bool) error {
-	flags := uint32(keyEventUnicode)
+func scanKeyFlags(extended, up bool) uint32 {
+	var flags uint32 = keyEventScanCode
+	if extended {
+		flags |= keyEventExtended
+	}
 	if up {
 		flags |= keyEventKeyUp
 	}
-	inputs := make([]winInput, len(units))
-	for i, u := range units {
-		inputs[i] = makeKeyInput(0, u, flags)
-	}
-	return sendInputs(inputs)
+	return flags
 }
+
+// scanKey injects a hardware scan code with wVk=0 (KEYEVENTF_SCANCODE).
+// Windows translates the scan code through the active keyboard layout and
+// delivers real key messages to the foreground window's IME.
+func (s *winSink) scanKey(scan uint16, extended bool, up bool) error {
+	return sendInputs([]winInput{makeKeyInput(0, scan, scanKeyFlags(extended, up))})
+}
+
+// sendInputChunkSize caps the number of INPUT structures in one SendInput call.
+// Cutting on a key-up boundary keeps down/up pairs together within a call.
+const sendInputChunkSize = 128
+
+// chunkScanInputs splits an ordered scan-code sequence into SendInput-sized
+// chunks without reordering any event.
+func chunkScanInputs(events []scanInput) [][]scanInput {
+	if len(events) == 0 {
+		return nil
+	}
+	var chunks [][]scanInput
+	start := 0
+	for i, e := range events {
+		n := i - start + 1
+		if (n >= sendInputChunkSize && e.up) || n >= 2*sendInputChunkSize {
+			chunks = append(chunks, events[start:i+1])
+			start = i + 1
+		}
+	}
+	if start < len(events) {
+		chunks = append(chunks, events[start:])
+	}
+	return chunks
+}
+
+// scanKeys submits a whole text input as one (or a few, for very long text)
+// SendInput calls, keeping the scan-code down/up order intact for the IME.
+func (s *winSink) scanKeys(events []scanInput) error {
+	for _, chunk := range chunkScanInputs(events) {
+		inputs := make([]winInput, 0, len(chunk))
+		for _, e := range chunk {
+			inputs = append(inputs, makeKeyInput(0, e.scan, scanKeyFlags(e.extended, e.up)))
+		}
+		if err := sendInputs(inputs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *winSink) numLockOn() bool { return keyState(windows.VK_NUMLOCK)&1 != 0 }
 
 func (s *winSink) mouseMove(dx, dy int32) error {
 	return sendInputs([]winInput{makeMouseInput(dx, dy, 0, mouseEventMove)})

@@ -106,8 +106,8 @@ func modifierFor(k protocol.Key, metaAsCtrl bool) (winMod, bool) {
 
 // virtualKey maps a non-modifier portable key to its Windows virtual-key code
 // and whether the extended-key flag is required. Windows virtual keys are
-// layout positions for letters/digits/shortcut keys; character text is sent
-// separately through KEYEVENTF_UNICODE.
+// layout positions for letters/digits/shortcut keys; printable text is sent as
+// paired hardware scan-code presses so the keyboard layout and IME see it.
 func virtualKey(k protocol.Key) (vk uint16, extended bool, ok bool) {
 	switch {
 	case k >= protocol.KeyA && k <= protocol.KeyZ:
@@ -200,4 +200,106 @@ func virtualKey(k protocol.Key) (vk uint16, extended bool, ok bool) {
 		return vkApps, true, true
 	}
 	return 0, false, false
+}
+
+// keyStroke describes one physical key on a Windows keyboard: its hardware
+// scan code (Set 1 make code), whether Shift is required to produce the
+// intended character, and whether KEYEVENTF_EXTENDEDKEY is required.
+type keyStroke struct {
+	scan     uint16
+	shift    bool
+	extended bool
+}
+
+// physKey identifies a physical key currently held down on the text path.
+type physKey struct {
+	scan     uint16
+	extended bool
+}
+
+// ansiStrokes maps every printable US-ASCII character (0x20..0x7E) to its
+// hardware scan code and Shift state. Scan codes describe physical key
+// positions and are independent of the active Windows keyboard layout, so
+// this table also serves as a fallback when a layout cannot resolve a rune.
+// Entries are {scan, shift, extended}.
+var ansiStrokes = [95]keyStroke{
+	// 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+	{0x39, false, false}, {0x02, true, false}, {0x28, true, false}, {0x04, true, false},
+	{0x05, true, false}, {0x06, true, false}, {0x08, true, false}, {0x28, false, false},
+	{0x09, true, false}, {0x0A, true, false}, {0x09, true, false}, {0x0D, true, false},
+	{0x33, false, false}, {0x0C, false, false}, {0x34, false, false}, {0x35, false, false},
+	// 0x30..0x3F: 0..9 : ; < = > ?
+	{0x0B, false, false}, {0x02, false, false}, {0x03, false, false}, {0x04, false, false},
+	{0x05, false, false}, {0x06, false, false}, {0x07, false, false}, {0x08, false, false},
+	{0x09, false, false}, {0x0A, false, false}, {0x27, true, false}, {0x27, false, false},
+	{0x33, true, false}, {0x0D, false, false}, {0x34, true, false}, {0x35, true, false},
+	// 0x40..0x4F: @ A..O
+	{0x03, true, false}, {0x1E, true, false}, {0x30, true, false}, {0x2E, true, false},
+	{0x20, true, false}, {0x12, true, false}, {0x21, true, false}, {0x22, true, false},
+	{0x23, true, false}, {0x17, true, false}, {0x24, true, false}, {0x25, true, false},
+	{0x26, true, false}, {0x32, true, false}, {0x31, true, false}, {0x18, true, false},
+	// 0x50..0x5F: P..Z [ \ ] ^ _
+	{0x19, true, false}, {0x10, true, false}, {0x13, true, false}, {0x1F, true, false},
+	{0x14, true, false}, {0x16, true, false}, {0x2F, true, false}, {0x11, true, false},
+	{0x2D, true, false}, {0x15, true, false}, {0x2C, true, false}, {0x1A, false, false},
+	{0x2C, false, false}, {0x1B, false, false}, {0x07, true, false}, {0x0C, true, false},
+	// 0x60..0x6F: ` a..o
+	{0x29, false, false}, {0x1E, false, false}, {0x30, false, false}, {0x2E, false, false},
+	{0x20, false, false}, {0x12, false, false}, {0x21, false, false}, {0x22, false, false},
+	{0x23, false, false}, {0x17, false, false}, {0x24, false, false}, {0x25, false, false},
+	{0x26, false, false}, {0x32, false, false}, {0x31, false, false}, {0x18, false, false},
+	// 0x70..0x7E: p..z { | } ~
+	{0x19, false, false}, {0x10, false, false}, {0x13, false, false}, {0x1F, false, false},
+	{0x14, false, false}, {0x16, false, false}, {0x2F, false, false}, {0x11, false, false},
+	{0x2D, false, false}, {0x15, false, false}, {0x2C, false, false}, {0x1A, true, false},
+	{0x2C, true, false}, {0x1B, true, false}, {0x29, true, false},
+}
+
+// ansiStroke resolves a printable US-ASCII character using the fixed hardware
+// scan codes. Characters outside US-ASCII are not covered here; on Windows the
+// active keyboard layout is queried first (see layout_windows.go).
+func ansiStroke(r rune) (keyStroke, bool) {
+	if r < 0x20 || r > 0x7e {
+		return keyStroke{}, false
+	}
+	return ansiStrokes[r-0x20], true
+}
+
+// hardwareStroke returns the hardware scan code for a Windows virtual key
+// needed by the physical key path (Shift, Alt, NumLock, numpad digits).
+// These are fixed Set 1 scan codes, independent of the keyboard layout.
+func hardwareStroke(vk uint16) (keyStroke, bool) {
+	switch vk {
+	case vkShift, vkLShift:
+		return keyStroke{scan: 0x2a}, true
+	case vkRShift:
+		return keyStroke{scan: 0x36}, true
+	case vkMenu, vkLMenu:
+		return keyStroke{scan: 0x38}, true
+	case vkRMenu:
+		return keyStroke{scan: 0x38, extended: true}, true
+	case vkNumLock:
+		return keyStroke{scan: 0x45}, true
+	case vkNumpad0:
+		return keyStroke{scan: 0x52}, true
+	case vkNumpad1:
+		return keyStroke{scan: 0x4f}, true
+	case vkNumpad2:
+		return keyStroke{scan: 0x50}, true
+	case vkNumpad3:
+		return keyStroke{scan: 0x51}, true
+	case vkNumpad4:
+		return keyStroke{scan: 0x4b}, true
+	case vkNumpad5:
+		return keyStroke{scan: 0x4c}, true
+	case vkNumpad6:
+		return keyStroke{scan: 0x4d}, true
+	case vkNumpad7:
+		return keyStroke{scan: 0x47}, true
+	case vkNumpad8:
+		return keyStroke{scan: 0x48}, true
+	case vkNumpad9:
+		return keyStroke{scan: 0x49}, true
+	}
+	return keyStroke{}, false
 }

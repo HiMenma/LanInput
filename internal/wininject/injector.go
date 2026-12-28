@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sort"
+	"strconv"
 	"sync"
 	"time"
-	"unicode/utf16"
 
 	"laninput/internal/protocol"
 )
@@ -31,11 +32,21 @@ type Config struct {
 	Logf func(format string, args ...any)
 }
 
+// scanInput is one hardware scan-code key event in a batch submitted to
+// SendInput. Order is preserved so down/up pairs reach the IME intact.
+type scanInput struct {
+	scan     uint16
+	extended bool
+	up       bool
+}
+
 // sink is the platform-specific backend. All methods are called on the
 // dedicated worker goroutine, which is locked to one OS thread.
 type sink interface {
 	key(vk uint16, extended bool, up bool) error
-	unicode(units []uint16, up bool) error
+	scanKey(scan uint16, extended bool, up bool) error
+	scanKeys(events []scanInput) error
+	numLockOn() bool
 	mouseMove(dx, dy int32) error
 	mouseButton(button uint16, down bool) error
 	scroll(dx, dy int32) error
@@ -177,6 +188,10 @@ type state struct {
 	// keysHeld remembers non-modifier virtual keys pressed through the
 	// shortcut/physical path and whether they need the extended flag.
 	keysHeld map[uint16]bool
+	// physHeld remembers hardware scan-code keys pressed by the IME-aware
+	// text path. Text taps press and release within one command, so this map
+	// is normally empty; releaseAll uses it to clean up after a failed up.
+	physHeld map[physKey]bool
 	// buttonsHeld is a bitmask indexed by protocol button id.
 	buttonsHeld uint8
 
@@ -190,6 +205,7 @@ func newState(cfg Config, sk sink) *state {
 		sk:       sk,
 		modsHeld: make(map[uint16]int),
 		keysHeld: make(map[uint16]bool),
+		physHeld: make(map[physKey]bool),
 	}
 }
 
@@ -231,11 +247,26 @@ func (s *state) releaseAll() error {
 			firstErr = err
 		}
 	}
-	// Order: ordinary keys, then modifiers, then mouse buttons.
+	// Order: ordinary keys, transient physical keys, then modifiers, then
+	// mouse buttons. Physical keys are released in scan order for determinism.
 	for vk, ext := range s.keysHeld {
 		keep(s.sk.key(vk, ext, true))
 	}
 	clear(s.keysHeld)
+	phys := make([]physKey, 0, len(s.physHeld))
+	for k := range s.physHeld {
+		phys = append(phys, k)
+	}
+	sort.Slice(phys, func(i, j int) bool {
+		if phys[i].scan != phys[j].scan {
+			return phys[i].scan < phys[j].scan
+		}
+		return !phys[i].extended && phys[j].extended
+	})
+	for _, k := range phys {
+		keep(s.sk.scanKey(k.scan, k.extended, true))
+	}
+	clear(s.physHeld)
 	for vk := range s.modsHeld {
 		keep(s.sk.key(vk, modifierExtended(vk), true))
 	}
@@ -274,23 +305,154 @@ func (s *state) keyDown(e protocol.InputEvent) error {
 
 	shortcut := e.Mods.Has(protocol.ModCtrl) || e.Mods.Has(protocol.ModAlt) || e.Mods.Has(protocol.ModMeta)
 	if !shortcut && e.Text != "" {
-		units := utf16.Encode([]rune(e.Text))
-		if len(units) == 0 {
-			return nil
-		}
-		// KEYEVENTF_UNICODE bypasses the Windows keyboard layout entirely.
-		if err := s.sk.unicode(units, false); err != nil {
-			return err
-		}
-		return s.sk.unicode(units, true)
+		return s.typeText(e.Text)
 	}
 
+	// Shortcuts stay on the virtual-key path so Ctrl/Alt/Meta chords reach the
+	// application rather than being consumed as text by a Chinese IME.
 	vk, ext, ok := virtualKey(k)
 	if !ok {
 		return nil
 	}
 	s.keysHeld[vk] = ext
 	return s.sk.key(vk, ext, false)
+}
+
+// scanBatch accumulates the scan-code events of one text command so they can
+// be submitted to SendInput in a single call, keeping the IME's key sequence
+// contiguous.
+type scanBatch struct {
+	events         []scanInput
+	numLockChecked bool
+	numLock        bool
+}
+
+func (b *scanBatch) down(k physKey) {
+	b.events = append(b.events, scanInput{scan: k.scan, extended: k.extended})
+}
+
+func (b *scanBatch) up(k physKey) {
+	b.events = append(b.events, scanInput{scan: k.scan, extended: k.extended, up: true})
+}
+
+func (b *scanBatch) tap(k physKey) {
+	b.down(k)
+	b.up(k)
+}
+
+func (b *scanBatch) numLockOn(sk sink) bool {
+	if !b.numLockChecked {
+		b.numLock = sk.numLockOn()
+		b.numLockChecked = true
+	}
+	return b.numLock
+}
+
+// typeText converts printable text into paired hardware scan-code key presses.
+// Unlike KEYEVENTF_UNICODE, these events pass through the Windows keyboard
+// layout and IME, allowing Chinese IMEs to enter pinyin composition.
+func (s *state) typeText(text string) error {
+	var b scanBatch
+	caps := beginTextLayout()
+	for _, r := range text {
+		st, ok := strokeForRune(r, caps)
+		if ok {
+			s.appendStroke(&b, st)
+			continue
+		}
+		s.appendUnmappable(&b, r)
+	}
+	return s.flushScanBatch(&b)
+}
+
+// flushScanBatch submits all events in one call. If submission fails, every
+// key in the batch is marked as potentially held so releaseAll can let go of
+// any dangling press (SendInput may have injected part of the batch).
+func (s *state) flushScanBatch(b *scanBatch) error {
+	if len(b.events) == 0 {
+		return nil
+	}
+	if err := s.sk.scanKeys(b.events); err != nil {
+		// ErrUnsupported means no events were injected at all; any other
+		// failure may have injected part of the batch, so keep every key as
+		// potentially held for releaseAll.
+		if !errors.Is(err, ErrUnsupported) {
+			for _, e := range b.events {
+				s.physHeld[physKey{scan: e.scan, extended: e.extended}] = true
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *state) shiftHeld() bool {
+	return s.modsHeld[vkLShift] > 0 || s.modsHeld[vkRShift] > 0
+}
+
+// appendStroke presses and releases one physical character key. Shift is pressed
+// only when the character needs it and the user is not already holding Shift;
+// extra Shift taps would toggle Chinese/English IME mode or break composition.
+func (s *state) appendStroke(b *scanBatch, st keyStroke) {
+	var shift physKey
+	needShift := st.shift && !s.shiftHeld()
+	if needShift {
+		sk, ok := hardwareStroke(vkLShift)
+		if !ok {
+			return
+		}
+		shift = physKey{scan: sk.scan, extended: sk.extended}
+		b.down(shift)
+	}
+	b.tap(physKey{scan: st.scan, extended: st.extended})
+	if needShift {
+		b.up(shift)
+	}
+}
+
+// appendUnmappable handles BMP characters with no physical key on the active
+// Windows layout using Alt + numpad decimal entry. This stays on the physical
+// key path so no KEYEVENTF_UNICODE event bypasses the keyboard layout/IME.
+// Characters outside the BMP (e.g. emoji) cannot be entered this way and are
+// skipped.
+func (s *state) appendUnmappable(b *scanBatch, r rune) {
+	if r < 0 || r > 0xffff {
+		return
+	}
+	altStroke, ok := hardwareStroke(vkLMenu)
+	if !ok {
+		return
+	}
+	alt := physKey{scan: altStroke.scan, extended: altStroke.extended}
+
+	// Numpad digits only produce digits when NumLock is on; restore it after.
+	toggleNumLock := !b.numLockOn(s.sk)
+	var numLock physKey
+	if toggleNumLock {
+		nl, ok := hardwareStroke(vkNumLock)
+		if !ok {
+			return
+		}
+		numLock = physKey{scan: nl.scan, extended: nl.extended}
+		b.tap(numLock)
+	}
+	b.down(alt)
+	for _, d := range altCodeDigits(uint16(r)) {
+		if st, ok := hardwareStroke(vkNumpad0 + uint16(d-'0')); ok {
+			b.tap(physKey{scan: st.scan, extended: st.extended})
+		}
+	}
+	b.up(alt)
+	if toggleNumLock {
+		b.tap(numLock)
+	}
+}
+
+// altCodeDigits returns the decimal Alt-code digits for a UTF-16 code unit.
+// A leading zero prevents Windows from interpreting values above 32767 as a
+// signed 16-bit number.
+func altCodeDigits(code uint16) []byte {
+	return strconv.AppendUint([]byte{'0'}, uint64(code), 10)
 }
 
 func (s *state) keyUp(e protocol.InputEvent) error {
