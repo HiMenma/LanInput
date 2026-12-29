@@ -12,15 +12,26 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"unsafe"
 )
 
 type systemClipboard struct{}
 
+// pbMu serialises every access to NSPasteboard.generalPasteboard across the
+// whole process. AppKit's NSPasteboard is not thread-safe for concurrent calls
+// from arbitrary goroutines (concurrent stringForType:/setString: from two
+// goroutines reproducibly crash inside the Objective-C/AppKit runtime, even
+// through separate New() Backend values), so per-Syncer mutexes are not enough
+// to uphold the Backend concurrency contract.
+var pbMu sync.Mutex
+
 // New returns the macOS NSPasteboard backend.
 func New() Backend { return systemClipboard{} }
 
 func (systemClipboard) ReadText() (string, error) {
+	pbMu.Lock()
+	defer pbMu.Unlock()
 	var n C.size_t
 	ptr := C.li_pasteboard_read(&n)
 	if ptr == nil {
@@ -37,6 +48,8 @@ func (systemClipboard) ReadText() (string, error) {
 }
 
 func (systemClipboard) WriteText(text string) error {
+	pbMu.Lock()
+	defer pbMu.Unlock()
 	cs := C.CString(text)
 	defer C.free(unsafe.Pointer(cs))
 	if C.li_pasteboard_write(cs, C.size_t(len(text))) == 0 {

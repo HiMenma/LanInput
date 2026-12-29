@@ -23,6 +23,26 @@ import (
 	"laninput/internal/trust"
 )
 
+// memClipboard isolates controller tests from the macOS general pasteboard so
+// tests never read the developer's clipboard or overwrite its contents.
+type memClipboard struct {
+	mu   sync.Mutex
+	text string
+}
+
+func (m *memClipboard) ReadText() (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.text, nil
+}
+
+func (m *memClipboard) WriteText(text string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.text = text
+	return nil
+}
+
 func TestNormalizeEndpoint(t *testing.T) {
 	valid := []struct{ in, want string }{
 		{"192.168.1.20", "192.168.1.20:42051"},
@@ -282,6 +302,7 @@ func TestControllerPairConnectSendAndForget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
 	}
+	ctrl.clipBackend = &memClipboard{text: "local initial"}
 	ctrlCtx, ctrlCancel := context.WithCancel(context.Background())
 	ctrl.ctx = ctrlCtx
 	ctrl.cancel = ctrlCancel
@@ -533,6 +554,7 @@ func TestControllerReconnectBackoffAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewController: %v", err)
 	}
+	ctrl.clipBackend = &memClipboard{text: "local initial"}
 	ctrlCtx, ctrlCancel := context.WithCancel(context.Background())
 	ctrl.ctx = ctrlCtx
 	ctrl.cancel = ctrlCancel
@@ -650,6 +672,7 @@ func TestControllerReceiverPauseRequiresConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctrl.clipBackend = &memClipboard{text: "local initial"}
 	ctrlCtx, ctrlCancel := context.WithCancel(context.Background())
 	ctrl.ctx = ctrlCtx
 	ctrl.cancel = ctrlCancel

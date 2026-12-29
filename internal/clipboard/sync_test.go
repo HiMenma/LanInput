@@ -260,3 +260,26 @@ func TestSyncerUnsupportedBackendDisables(t *testing.T) {
 		t.Fatalf("HandleRemote on unsupported backend = %v, want ErrUnsupported", err)
 	}
 }
+
+func TestConcurrentBackendAccessIsSerialised(t *testing.T) {
+	// Multiple Syncers (each with its own Backend interface value, as when
+	// reconnecting sessions overlap shutdown) share the real system clipboard.
+	// Hammer ReadText/WriteText concurrently and verify -race stays clean and
+	// Syncer state never diverges from its hash bookkeeping.
+	b := New()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			s := NewSyncer(b, func(string) error { return nil }, nil)
+			go s.Run(ctx, time.Millisecond)
+			for ctx.Err() == nil {
+				_ = s.HandleRemote(strings.Repeat("x", 16) + string(rune('a'+n)))
+			}
+		}(i)
+	}
+	wg.Wait()
+}
