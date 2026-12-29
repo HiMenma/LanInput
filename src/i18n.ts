@@ -429,6 +429,7 @@ const BACKEND_EN_PREFIX: ReadonlyArray<readonly [string, string]> = [
   ["移除信任失败：", "Failed to remove trusted device: "],
   ["无法连接设备：", "Unable to connect to device: "],
   ["激活远程控制失败：", "Failed to activate remote control: "],
+  ["初始化远程指针失败：", "Failed to initialize remote pointer: "],
   ["保存快捷键配置失败：", "Failed to save shortcut configuration: "],
 ];
 
