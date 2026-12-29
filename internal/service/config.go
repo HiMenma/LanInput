@@ -8,18 +8,74 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"laninput/internal/protocol"
 )
 
-// Windows named pipes used by the service. The SDDL grants full access to
-// LocalSystem and the Builtin Administrators group only, and protects the
-// objects from remote access.
+// Windows named pipes used by the service. go-winio creates every pipe with
+// FILE_PIPE_REJECT_REMOTE_CLIENTS, so remote (SMB) clients are rejected by the
+// kernel. PipeSDDL grants full access to LocalSystem and the Builtin
+// Administrators group only and is used for the agent and admin control
+// pipes. The pairing and companion pipes use a per-user DACL built by
+// PairingPipeSDDL / CompanionPipeSDDL.
 const (
-	AgentPipeName   = `\\.\pipe\laninput-agent`
-	ControlPipeName = `\\.\pipe\laninput-control`
-	PipeSDDL        = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+	AgentPipeName     = `\\.\pipe\laninput-agent`
+	ControlPipeName   = `\\.\pipe\laninput-control`
+	PairingPipeName   = `\\.\pipe\laninput-pairing`
+	CompanionPipeName = `\\.\pipe\laninput-companion`
+	PipeSDDL          = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 )
+
+// PairingPipeSDDL returns the protected DACL for the local pairing pipe:
+// full access for LocalSystem and generic read/write (no WRITE_DAC or
+// WRITE_OWNER) for userSID. userSID must be the SID of the user logged on to
+// the active console session (see sessionUserSID); validating it here prevents
+// SDDL injection. Administrators, Everyone, Authenticated Users and
+// Interactive Users are deliberately not granted access.
+func PairingPipeSDDL(userSID string) (string, error) {
+	return perUserPipeSDDL(userSID)
+}
+
+// CompanionPipeSDDL returns the protected DACL for the tray companion's local
+// control pipe. It matches PairingPipeSDDL: full access for LocalSystem and
+// read/write for the active console user only. The companion pipe exposes
+// status, pairing approval and the user-facing pause/resume and allow-pairing
+// switches; it never grants access to the admin control pipe, the session
+// agent pipe or raw input injection.
+func CompanionPipeSDDL(userSID string) (string, error) {
+	return perUserPipeSDDL(userSID)
+}
+
+func perUserPipeSDDL(userSID string) (string, error) {
+	if !validUserSID(userSID) {
+		return "", fmt.Errorf("service: invalid user SID %q", userSID)
+	}
+	return "D:P(A;;GA;;;SY)(A;;GRGW;;;" + userSID + ")", nil
+}
+
+// validUserSID reports whether sid is a revision-1 SID string such as
+// S-1-5-21-3623811015-3361044348-30300820-1013.
+func validUserSID(sid string) bool {
+	if len(sid) < 4 || len(sid) > 184 || !strings.HasPrefix(sid, "S-1-") {
+		return false
+	}
+	parts := strings.Split(sid, "-")
+	if len(parts) < 4 || parts[0] != "S" || parts[1] != "1" {
+		return false
+	}
+	for _, part := range parts[2:] {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // FrameAgentInit is the first frame an agent writes on the agent pipe. It
 // authenticates the helper to the service with the per-launch random token.

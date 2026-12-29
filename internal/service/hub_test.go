@@ -265,6 +265,12 @@ func (f *fakeBackend) Status() receiver.Status {
 	return f.status
 }
 
+func (f *fakeBackend) PendingPairings() []receiver.PairingRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]receiver.PairingRequest(nil), f.status.Pending...)
+}
+
 func (f *fakeBackend) ApprovePairing(id string, approve bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
