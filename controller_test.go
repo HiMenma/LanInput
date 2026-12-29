@@ -613,3 +613,123 @@ func TestControllerReconnectBackoffAndRecovery(t *testing.T) {
 		t.Fatal("missing reconnect backoff log")
 	}
 }
+
+// TestControllerReceiverPauseRequiresConfirmation verifies the full
+// pause -> resume flow on the sender side:
+//  1. receiver pause notifies Mac and stops capture (ReceiverPaused + ResumeRequired);
+//  2. StartControl is refused while the receiver is still paused;
+//  3. after the receiver resumes, injection does NOT restart automatically
+//     (ResumeRequired stays true until the user confirms);
+//  4. repeated pause notifications stay idempotent and Disconnect resets the gate.
+func TestControllerReceiverPauseRequiresConfirmation(t *testing.T) {
+	t.Setenv("LANINPUT_DATA_DIR", filepath.Join(t.TempDir(), "sender"))
+	rid, err := identity.Generate("WinPauseReceiver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rstore, err := trust.Load(filepath.Join(t.TempDir(), "peers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inj := &testInjector{}
+	recvCtx, recvCancel := context.WithCancel(context.Background())
+	defer recvCancel()
+	srv := receiver.New(rid, rstore, inj, receiver.Config{
+		Host:             "127.0.0.1",
+		Port:             -1,
+		AllowPairing:     true,
+		HeartbeatTimeout: 5 * time.Second,
+	}, logging.NewMemory(nil))
+	if err := srv.Start(recvCtx); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	endpoint := srv.Addr()
+
+	ctrl, err := NewController()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrlCtx, ctrlCancel := context.WithCancel(context.Background())
+	ctrl.ctx = ctrlCtx
+	ctrl.cancel = ctrlCancel
+	defer ctrl.shutdown()
+
+	if err := ctrl.store.Add(trust.Peer{
+		Fingerprint: rid.Fingerprint(),
+		Name:        "WinPauseReceiver",
+		Role:        protocol.RoleReceiver,
+		Endpoint:    endpoint,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rstore.Add(trust.Peer{Fingerprint: ctrl.fingerprint, Name: ctrl.deviceName, Role: protocol.RoleSender}); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.mu.Lock()
+	ctrl.rebuildDevicesLocked()
+	ctrl.mu.Unlock()
+
+	if err := ctrl.ConnectDevice(rid.Fingerprint()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "controller connected", func() bool {
+		return ctrl.GetState().Connection.State == "connected"
+	})
+
+	// Without a real CGEventTap (no TCC prompt in unit tests), simulate active
+	// capture state; stopControlForPause clears it without touching a tap.
+	ctrl.mu.Lock()
+	ctrl.capturing = true
+	ctrl.conn.State = "controlling"
+	ctrl.mu.Unlock()
+
+	srv.SetAcceptInput(false)
+	waitFor(t, 5*time.Second, "Mac receives pause and stops control", func() bool {
+		st := ctrl.GetState()
+		return st.Connection.ReceiverPaused && st.Connection.ResumeRequired && st.Connection.State == "connected"
+	})
+	ctrl.mu.Lock()
+	capturingAfterPause := ctrl.capturing
+	ctrl.mu.Unlock()
+	if capturingAfterPause {
+		t.Fatal("capture still running after receiver pause")
+	}
+	if err := ctrl.StartControl(); err == nil || !strings.Contains(err.Error(), "接收端已暂停输入") {
+		t.Fatalf("StartControl while receiver paused error = %v", err)
+	}
+
+	// Resume on Windows: Mac must NOT auto-resume control; it keeps the
+	// confirmation gate armed until the user clicks 继续控制 / presses toggle.
+	srv.SetAcceptInput(true)
+	waitFor(t, 5*time.Second, "Mac learns receiver resumed", func() bool {
+		return !ctrl.GetState().Connection.ReceiverPaused
+	})
+	if st := ctrl.GetState(); !st.Connection.ResumeRequired || st.Connection.State != "connected" {
+		t.Fatalf("state after receiver resume = %+v, want connected with resumeRequired=true", st.Connection)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if st := ctrl.GetState(); st.Connection.State != "connected" || !st.Connection.ResumeRequired {
+		t.Fatalf("control restarted without user confirmation: %+v", st.Connection)
+	}
+	if st := srv.Status(); st.Session == nil || st.Session.ControlActive {
+		t.Fatalf("receiver control active without confirmation: %+v", st.Session)
+	}
+
+	// Repeated pause notification is idempotent and never clears the gate.
+	sess := ctrl.sess
+	ctrl.onReceiverPause(sess, true)
+	ctrl.onReceiverPause(sess, true)
+	if st := ctrl.GetState(); !st.Connection.ReceiverPaused || !st.Connection.ResumeRequired {
+		t.Fatalf("repeated pause state = %+v", st.Connection)
+	}
+	ctrl.onReceiverPause(sess, false)
+
+	// Disconnect clears the confirmation gate for a fresh session.
+	if err := ctrl.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if st := ctrl.GetState(); st.Connection.ReceiverPaused || st.Connection.ResumeRequired {
+		t.Fatalf("disconnect should reset pause flags: %+v", st.Connection)
+	}
+}

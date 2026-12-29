@@ -917,6 +917,7 @@ input {
 .link-tag[data-state="controlling"],
 .link-tag[data-state="reconnecting"],
 .link-tag[data-state="connecting"],
+.link-tag[data-state="paused"],
 .link-tag[data-state="error"] {
   color: var(--accent-text);
   border-color: var(--accent-line);
@@ -967,6 +968,10 @@ input {
   background: var(--bg-inset);
 }
 
+.readout[data-state="paused"] {
+  border-color: var(--accent-line);
+}
+
 .readout[data-state="error"] {
   border-color: var(--accent-line);
 }
@@ -985,6 +990,7 @@ input {
 }
 
 .readout[data-state="controlling"] .state-stamp,
+.readout[data-state="paused"] .state-stamp,
 .readout[data-state="error"] .state-stamp {
   color: var(--accent-text);
 }
@@ -1108,6 +1114,17 @@ input {
   }
 }
 
+.signal[data-state="paused"] .signal-core {
+  border-color: var(--accent);
+}
+
+.signal[data-state="paused"] .signal-core::after {
+  border-color: var(--accent);
+  background: var(--accent);
+  inset: 12px;
+  border-radius: 1px;
+}
+
 .signal[data-state="error"] .signal-core {
   border-color: var(--accent);
 }
@@ -1131,6 +1148,7 @@ input {
 }
 
 .signal[data-state="controlling"] .signal-label,
+.signal[data-state="paused"] .signal-label,
 .signal[data-state="reconnecting"] .signal-label,
 .signal[data-state="error"] .signal-label {
   color: var(--accent-text);
