@@ -17,33 +17,58 @@
           </svg>
           <div class="brand-copy">
             <div class="wordmark">LANINPUT</div>
-            <div class="brand-sub">局域网输入控制</div>
+            <div class="brand-sub" data-i18n="brand.sub">局域网输入控制</div>
           </div>
         </div>
 
         <div class="topbar-identity">
           <div class="identity-block">
-            <span class="micro-label">本机 / THIS MAC</span>
+            <span class="micro-label" data-i18n="header.localMac">本机 / THIS MAC</span>
             <span class="identity-name" id="device-name">…</span>
             <span class="identity-id mono" id="device-id"></span>
           </div>
-          <button class="fp-chip" id="fp-chip" type="button" title="复制完整设备指纹">
-            <span class="micro-label">指纹</span>
+          <button class="fp-chip" id="fp-chip" type="button" data-i18n-title="header.fpCopyLabel" title="复制完整设备指纹">
+            <span class="micro-label" data-i18n="fp.label">指纹</span>
             <code id="fp-short" class="mono"></code>
-            <span class="fp-copy">复制</span>
+            <span class="fp-copy" data-i18n="common.copy">复制</span>
           </button>
-          <div class="perm-chips" aria-label="系统权限状态">
-            <span class="perm-chip" id="chip-accessibility"><i class="lamp-dot"></i>辅助功能</span>
-            <span class="perm-chip" id="chip-listen"><i class="lamp-dot"></i>输入监控</span>
+          <div class="perm-chips" data-i18n-aria-label="header.permissionsAria" aria-label="系统权限状态">
+            <span class="perm-chip" id="chip-accessibility"><i class="lamp-dot"></i><span data-i18n="perm.accessibility">辅助功能</span></span>
+            <span class="perm-chip" id="chip-listen"><i class="lamp-dot"></i><span data-i18n="perm.listen">输入监控</span></span>
           </div>
+          <button class="theme-chip" id="theme-toggle" type="button" title="切换到深色主题" aria-label="切换到深色主题">
+            <svg class="theme-icon theme-icon-sun" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.4" />
+              <path
+                d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.35 3.35l1.13 1.13M11.52 11.52l1.13 1.13M12.65 3.35l-1.13 1.13M4.48 11.52l-1.13 1.13"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linecap="round"
+              />
+            </svg>
+            <svg class="theme-icon theme-icon-moon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                d="M13.2 9.7A5.7 5.7 0 0 1 6.3 2.8a5.7 5.7 0 1 0 6.9 6.9Z"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span id="theme-toggle-label">浅色</span>
+          </button>
+          <button class="theme-chip lang-chip" id="lang-toggle" type="button" title="切换到英文" aria-label="切换到英文">
+            <span id="lang-toggle-label">中文</span>
+          </button>
         </div>
       </header>
 
       <section class="perm-gate" id="perm-gate" hidden aria-labelledby="perm-title">
         <div class="perm-gate-copy">
-          <span class="micro-label">00 / 系统权限</span>
-          <h2 id="perm-title">允许 LanInput 捕获键鼠输入</h2>
-          <p>
+          <span class="micro-label" data-i18n="permGate.section">00 / 系统权限</span>
+          <h2 id="perm-title" data-i18n="permGate.title">允许 LanInput 捕获键鼠输入</h2>
+          <p data-i18n="permGate.desc">
             macOS 通过 CGEventTap 拦截键盘、鼠标与触控板事件，需要「辅助功能」与「输入监控」两项授权。
             授权后回到本窗口；若状态未刷新，请退出并重新打开应用。
           </p>
@@ -53,20 +78,20 @@
           <div class="perm-step" id="step-accessibility">
             <span class="step-no mono">1</span>
             <div class="step-body">
-              <div class="step-title">辅助功能 <span class="step-en mono">Accessibility</span></div>
-              <div class="step-desc">拦截并转发本机键鼠事件</div>
-              <div class="step-state mono" data-state="missing" id="step-accessibility-state">未授权</div>
+              <div class="step-title"><span data-i18n="perm.accessibility">辅助功能</span> <span class="step-en mono" data-i18n="perm.accessibilityEn">Accessibility</span></div>
+              <div class="step-desc" data-i18n="perm.accessibilityDesc">拦截并转发本机键鼠事件</div>
+              <div class="step-state mono" data-state="missing" id="step-accessibility-state" data-i18n="perm.ungranted">未授权</div>
             </div>
-            <button class="btn btn-outline btn-small" id="btn-accessibility" type="button">去授权</button>
+            <button class="btn btn-outline btn-small" id="btn-accessibility" type="button" data-i18n="perm.grant">去授权</button>
           </div>
           <div class="perm-step" id="step-listen">
             <span class="step-no mono">2</span>
             <div class="step-body">
-              <div class="step-title">输入监控 <span class="step-en mono">Input Monitoring</span></div>
-              <div class="step-desc">读取键盘与触控板输入流</div>
-              <div class="step-state mono" data-state="missing" id="step-listen-state">未授权</div>
+              <div class="step-title"><span data-i18n="perm.listen">输入监控</span> <span class="step-en mono" data-i18n="perm.listenEn">Input Monitoring</span></div>
+              <div class="step-desc" data-i18n="perm.listenDesc">读取键盘与触控板输入流</div>
+              <div class="step-state mono" data-state="missing" id="step-listen-state" data-i18n="perm.ungranted">未授权</div>
             </div>
-            <button class="btn btn-outline btn-small" id="btn-listen" type="button">去授权</button>
+            <button class="btn btn-outline btn-small" id="btn-listen" type="button" data-i18n="perm.grant">去授权</button>
           </div>
         </div>
       </section>
@@ -75,24 +100,25 @@
         <section class="roster" aria-labelledby="roster-title">
           <header class="section-head">
             <div>
-              <span class="micro-label">01 / 接收端</span>
-              <h1 id="roster-title">设备名册</h1>
+              <span class="micro-label" data-i18n="roster.section">01 / 接收端</span>
+              <h1 id="roster-title" data-i18n="roster.title">设备名册</h1>
             </div>
             <span class="roster-count mono" id="device-count">0</span>
           </header>
 
           <form class="manual-add" id="manual-form" autocomplete="off">
-            <label class="micro-label" for="manual-input">手动添加地址</label>
+            <label class="micro-label" for="manual-input" data-i18n="manual.label">手动添加地址</label>
             <div class="manual-row">
               <input
                 id="manual-input"
                 name="addr"
                 type="text"
                 placeholder="192.168.1.20 或 host:42051"
+                data-i18n-placeholder="manual.placeholder"
                 spellcheck="false"
                 autocomplete="off"
               />
-              <button class="btn btn-outline btn-small" type="submit">加入</button>
+              <button class="btn btn-outline btn-small" type="submit" data-i18n="manual.add">加入</button>
             </div>
           </form>
 
@@ -100,8 +126,8 @@
 
           <div class="self-id">
             <div class="self-id-head">
-              <span class="micro-label">本机指纹 / SHA-256</span>
-              <button class="link-button" id="copy-fp" type="button">复制</button>
+              <span class="micro-label" data-i18n="roster.fpLabel">本机指纹 / SHA-256</span>
+              <button class="link-button" id="copy-fp" type="button" data-i18n="common.copy">复制</button>
             </div>
             <code class="self-fp mono" id="full-fp"></code>
           </div>
@@ -110,16 +136,16 @@
         <section class="console" aria-labelledby="console-title">
           <header class="section-head console-head">
             <div>
-              <span class="micro-label">02 / 链路与控制</span>
-              <h1 id="console-title">控制台</h1>
+              <span class="micro-label" data-i18n="console.section">02 / 链路与控制</span>
+              <h1 id="console-title" data-i18n="console.title">控制台</h1>
             </div>
             <span class="link-tag mono" id="link-tag" data-state="disconnected">STANDBY</span>
           </header>
 
           <div class="readout" id="readout" data-state="disconnected">
             <div class="readout-main">
-              <div class="state-stamp" id="state-stamp">未连接</div>
-              <div class="readout-device" id="readout-device">从左侧选择一台接收端</div>
+              <div class="state-stamp" id="state-stamp" data-i18n="conn.stamp.disconnected">未连接</div>
+              <div class="readout-device" id="readout-device" data-i18n="console.selectDevice">从左侧选择一台接收端</div>
               <div class="readout-endpoint mono" id="readout-endpoint"></div>
               <div class="readout-error" id="readout-error" hidden></div>
             </div>
@@ -130,37 +156,37 @@
           </div>
 
           <div class="control-strip">
-            <button class="btn btn-primary btn-large" id="primary-control" type="button" disabled>开始远程控制</button>
+            <button class="btn btn-primary btn-large" id="primary-control" type="button" disabled data-i18n="control.start">开始远程控制</button>
             <div class="control-hint" id="control-hint"></div>
           </div>
 
-          <div class="metrics" aria-label="链路指标">
+          <div class="metrics" data-i18n-aria-label="metrics.aria" aria-label="链路指标">
             <div class="metric">
-              <span class="micro-label">延迟 / RTT</span>
+              <span class="micro-label" data-i18n="metrics.latency">延迟 / RTT</span>
               <span class="metric-value mono"><span id="metric-latency">--</span><small>ms</small></span>
             </div>
             <div class="metric">
-              <span class="micro-label">已发送 / SENT</span>
+              <span class="micro-label" data-i18n="metrics.sent">已发送 / SENT</span>
               <span class="metric-value mono" id="metric-events">0</span>
             </div>
             <div class="metric">
-              <span class="micro-label">丢弃 / DROPPED</span>
+              <span class="micro-label" data-i18n="metrics.dropped">丢弃 / DROPPED</span>
               <span class="metric-value mono" id="metric-dropped">0</span>
             </div>
             <div class="metric metric-wide">
-              <span class="micro-label">会话 / SESSION</span>
+              <span class="micro-label" data-i18n="metrics.session">会话 / SESSION</span>
               <span class="metric-value mono metric-session" id="metric-session">--</span>
             </div>
           </div>
 
           <div class="shortcut-bar">
-            <span><kbd>Ctrl</kbd><kbd>Option</kbd><kbd>Space</kbd> 切换远程控制</span>
-            <span><kbd>Ctrl</kbd><kbd>Option</kbd><kbd>Esc</kbd> 紧急释放</span>
+            <span><kbd>Ctrl</kbd><kbd>Option</kbd><kbd>Space</kbd> <span data-i18n="shortcut.toggle">切换远程控制</span></span>
+            <span><kbd>Ctrl</kbd><kbd>Option</kbd><kbd>Esc</kbd> <span data-i18n="shortcut.release">紧急释放</span></span>
           </div>
 
           <section class="log-panel" aria-labelledby="log-title">
             <header class="log-head">
-              <span class="micro-label" id="log-title">03 / 活动记录</span>
+              <span class="micro-label" id="log-title" data-i18n="log.section">03 / 活动记录</span>
               <span class="micro-label mono" id="log-count">0</span>
             </header>
             <div class="log-lines" id="log-lines" role="log" aria-live="off"></div>
@@ -169,7 +195,7 @@
       </main>
 
       <footer class="footer-bar">
-        <span class="footer-item"><span class="micro-label">数据目录</span><code class="mono" id="data-dir"></code></span>
+        <span class="footer-item"><span class="micro-label" data-i18n="footer.dataDir">数据目录</span><code class="mono" id="data-dir"></code></span>
         <span class="footer-item mono" id="version"></span>
       </footer>
     </div>
@@ -177,25 +203,25 @@
     <div class="modal-backdrop" id="pairing-modal" hidden>
       <div class="pairing-ticket" id="pairing-ticket-container" role="dialog" aria-modal="true" aria-labelledby="pairing-title" tabindex="-1">
         <div class="ticket-head">
-          <span class="micro-label">PAIR VERIFY / 配对校验</span>
+          <span class="micro-label" data-i18n="pair.section">PAIR VERIFY / 配对校验</span>
           <span class="ticket-step mono" id="pairing-step">CONNECTING</span>
         </div>
-        <h2 id="pairing-title">核对接收端的 6 位验证码</h2>
+        <h2 id="pairing-title" data-i18n="pair.title">核对接收端的 6 位验证码</h2>
         <p class="ticket-peer">
           <span id="pairing-peer"></span>
           <code class="mono" id="pairing-endpoint"></code>
         </p>
-        <div class="pairing-code" id="pairing-code" aria-label="6 位验证码"></div>
+        <div class="pairing-code" id="pairing-code" data-i18n-aria-label="pair.codeLabel" aria-label="6 位验证码"></div>
         <p class="ticket-message" id="pairing-message"></p>
         <div class="ticket-fp">
-          <span class="micro-label">对端证书指纹</span>
+          <span class="micro-label" data-i18n="pair.fpLabel">对端证书指纹</span>
           <code class="mono" id="pairing-fp"></code>
         </div>
         <div class="ticket-actions">
-          <button class="btn btn-quiet" id="pair-reject" type="button">不一致，拒绝</button>
-          <button class="btn btn-primary" id="pair-approve" type="button">一致，确认配对</button>
+          <button class="btn btn-quiet" id="pair-reject" type="button" data-i18n="pair.reject">不一致，拒绝</button>
+          <button class="btn btn-primary" id="pair-approve" type="button" data-i18n="pair.approve">一致，确认配对</button>
         </div>
-        <button class="link-button ticket-cancel" id="pair-cancel" type="button">取消本次配对</button>
+        <button class="link-button ticket-cancel" id="pair-cancel" type="button" data-i18n="pair.cancel">取消本次配对</button>
       </div>
     </div>
 
