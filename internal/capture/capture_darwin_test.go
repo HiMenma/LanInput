@@ -170,7 +170,15 @@ func TestFlagsChangedCapsLockEmitsTap(t *testing.T) {
 func TestDisplaysReportValidTopology(t *testing.T) {
 	displays := Displays()
 	if len(displays) == 0 {
-		t.Fatal("expected at least one active display")
+		// macOS reports zero active displays when the display is asleep or the
+		// lid is closed (and on headless CI runners without a console session).
+		// Only skip in that exact state; an API error or a conversion drop in
+		// Displays() while displays are active must still fail.
+		activeCount := activeDisplayCount()
+		if activeCount == 0 {
+			t.Skip("no active displays (display asleep or headless session)")
+		}
+		t.Fatalf("expected %d active display(s) from CGGetActiveDisplayList, got 0 from Displays()", activeCount)
 	}
 	primary := 0
 	for _, d := range displays {
