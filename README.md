@@ -124,10 +124,12 @@ Default: `~/Library/Application Support/LanInput` (i.e. `os.UserConfigDir()/LanI
 
 | File | Contents |
 |---|---|
-| `identity.json` | Long-term Ed25519 identity key and device name |
+| `identity.json` | Device identity metadata (device ID, name, key store). The Ed25519 private key is stored in macOS Keychain / Windows DPAPI |
 | `peers.json` | Trusted receivers (public key fingerprint, device ID, name, endpoint, pairing time) |
 | `manual.json` | Manually added receiver addresses |
 | `sender.log` | Rotating log (also shown in the UI "Activity Log") |
+
+The Ed25519 private key seed is kept in the macOS login Keychain (service `app.laninput.identity`); `identity.json` holds only public metadata. An older `identity.json` containing a plaintext `privateKey` is migrated on first load without changing the device ID or fingerprint. On Windows the seed is sealed with DPAPI inside `identity.json` (`protectedKey`). If OS secure storage is unavailable, the identity falls back to the 0600 plaintext file format.
 
 ### macOS Permissions
 
@@ -254,7 +256,7 @@ The service starts the TLS listener, registers mDNS `_laninput._tcp.local.`, and
 ```
 
 - Service data directory: `C:\ProgramData\LanInput\`
-  - `identity.json` (Ed25519 identity; 0600 semantics enforced by directory permissions)
+  - `identity.json` (device identity metadata; the Ed25519 private key is DPAPI-protected in `protectedKey`, with the 0600 plaintext format as fallback)
   - `peers.json` (fingerprints of trusted senders)
   - `config.json` (optional configuration, see below)
   - `service.log`, `agent.log` (service and helper logs)
@@ -377,7 +379,6 @@ Note: these tests do not invoke real macOS CGEventTap or Windows `SendInput`, an
 - Mobile controller (reuse `internal/sender` protocol, pairing, and trust model with touch pointer and soft keyboard text)
 - Admin-free pairing UX (a desktop tray companion that views and approves pending pairing requests over an ACL-protected local interface)
 - Driver-level secure desktop support (evaluate Interception's commercial license or a custom signed HID/filter driver behind the `wininject` interface)
-- Store identity private keys in Keychain / Windows DPAPI or CNG instead of 0600 files
 
 ## License
 

@@ -26,7 +26,7 @@ import (
 const (
 	// FingerprintLen is the number of lowercase hex characters in a fingerprint.
 	FingerprintLen  = sha256.Size * 2
-	identityVersion = 1
+	identityVersion = 2
 )
 
 // Identity is the in-memory device identity.
@@ -38,12 +38,19 @@ type Identity struct {
 	CreatedAt  time.Time
 }
 
+// storedIdentity is the on-disk representation of a device identity. The
+// Ed25519 seed normally lives in OS secure storage (macOS Keychain) or is
+// sealed with DPAPI in ProtectedKey (Windows); only public metadata is kept in
+// the clear. PrivateKey is the legacy 0600 file format and remains as a
+// compatibility fallback when no OS protection is available.
 type storedIdentity struct {
-	Version    int       `json:"version"`
-	DeviceID   string    `json:"deviceId"`
-	Name       string    `json:"name"`
-	PrivateKey string    `json:"privateKey"` // base64 of the 32-byte Ed25519 seed
-	CreatedAt  time.Time `json:"createdAt"`
+	Version      int       `json:"version"`
+	DeviceID     string    `json:"deviceId"`
+	Name         string    `json:"name"`
+	KeyStore     string    `json:"keyStore,omitempty"`     // "keychain", "dpapi" or "file"
+	PrivateKey   string    `json:"privateKey,omitempty"`   // base64 of the 32-byte Ed25519 seed (legacy/fallback)
+	ProtectedKey string    `json:"protectedKey,omitempty"` // base64 of the OS-protected seed (Windows DPAPI)
+	CreatedAt    time.Time `json:"createdAt"`
 }
 
 // FingerprintFromPublicKey returns the lowercase hex SHA-256 of an Ed25519
@@ -109,7 +116,11 @@ func Generate(name string) (*Identity, error) {
 	}, nil
 }
 
-// Load reads an identity from path.
+// Load reads an identity from path. The private key seed is recovered from the
+// platform secure store (macOS Keychain or Windows DPAPI). Legacy identity
+// files that still hold a plaintext privateKey are migrated transparently:
+// the seed is moved into secure storage and scrubbed from the file, keeping
+// the device ID and fingerprint (and therefore every trust decision) intact.
 func Load(path string) (*Identity, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -119,22 +130,94 @@ func Load(path string) (*Identity, error) {
 	if err := json.Unmarshal(data, &st); err != nil {
 		return nil, fmt.Errorf("identity: parse %s: %w", path, err)
 	}
-	seed, err := base64.StdEncoding.DecodeString(st.PrivateKey)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, errors.New("identity: stored private key is invalid")
+
+	p := activeProtector()
+	var (
+		seed          []byte
+		pub           ed25519.PublicKey
+		fromProtected bool
+		protectedErr  error
+		plainErr      error
+	)
+
+	// Prefer the OS-protected copy of the seed.
+	if p != nil {
+		blob, derr := base64.StdEncoding.DecodeString(st.ProtectedKey)
+		switch {
+		case st.ProtectedKey != "" && derr != nil:
+			protectedErr = errors.New("identity: stored protected key is invalid")
+		default:
+			cand, oerr := p.Open(path, blob)
+			if oerr != nil {
+				if !errors.Is(oerr, errKeyNotFound) {
+					protectedErr = oerr
+				}
+			} else if pk, ok := seedForDevice(cand, st.DeviceID); ok {
+				seed, pub, fromProtected = cand, pk, true
+			} else {
+				protectedErr = errors.New("identity: stored device ID does not match private key")
+			}
+		}
 	}
-	priv := ed25519.NewKeyFromSeed(seed)
-	pub := priv.Public().(ed25519.PublicKey)
-	derivedID := DeviceIDFromPublicKey(pub)
-	if st.DeviceID != "" && st.DeviceID != derivedID {
-		return nil, errors.New("identity: stored device ID does not match private key")
+
+	// Fall back to the legacy plaintext key (also the file-only mode used when
+	// no OS secure storage is available).
+	if seed == nil && st.PrivateKey != "" {
+		cand, derr := base64.StdEncoding.DecodeString(st.PrivateKey)
+		if derr != nil || len(cand) != ed25519.SeedSize {
+			plainErr = errors.New("identity: stored private key is invalid")
+		} else if pk, ok := seedForDevice(cand, st.DeviceID); ok {
+			seed, pub = cand, pk
+		} else {
+			plainErr = errors.New("identity: stored device ID does not match private key")
+		}
 	}
+
+	if seed == nil {
+		switch {
+		case plainErr != nil:
+			return nil, plainErr
+		case protectedErr != nil:
+			return nil, fmt.Errorf("identity: open protected private key: %w", protectedErr)
+		case st.PrivateKey != "":
+			return nil, errors.New("identity: stored private key is invalid")
+		case st.ProtectedKey != "" && p == nil:
+			return nil, errors.New("identity: private key is protected by the operating system and cannot be read on this platform")
+		case p == nil:
+			return nil, errors.New("identity: stored private key is missing")
+		default:
+			return nil, fmt.Errorf("identity: private key not found in %s", p.Name())
+		}
+	}
+
+	// Migrate a legacy plaintext key into OS secure storage, or scrub a
+	// plaintext copy left behind by an interrupted migration. When secure
+	// storage is unavailable the plaintext copy stays as the fallback.
+	if st.PrivateKey != "" {
+		migrated := fromProtected
+		if !migrated && p != nil {
+			if blob, serr := p.Seal(path, seed); serr == nil {
+				st.ProtectedKey = encodeProtectedKey(blob)
+				migrated = true
+			}
+		}
+		if migrated {
+			st.PrivateKey = ""
+			st.KeyStore = p.Name()
+			st.Version = identityVersion
+			// Best effort: the seed is already safe in OS secure storage. If
+			// the rewrite fails, the plaintext copy is scrubbed on next load.
+			_ = writeStoredIdentity(path, st)
+		}
+	}
+
 	name := strings.TrimSpace(st.Name)
 	if name == "" {
 		name = "LanInput Device"
 	}
+	priv := ed25519.NewKeyFromSeed(seed)
 	return &Identity{
-		DeviceID:   derivedID,
+		DeviceID:   DeviceIDFromPublicKey(pub),
 		Name:       name,
 		PrivateKey: priv,
 		PublicKey:  pub,
@@ -142,7 +225,24 @@ func Load(path string) (*Identity, error) {
 	}, nil
 }
 
-// Save writes the identity atomically with 0600 permissions.
+// seedForDevice validates seed length and checks it matches deviceID when one
+// is recorded.
+func seedForDevice(seed []byte, deviceID string) (ed25519.PublicKey, bool) {
+	if len(seed) != ed25519.SeedSize {
+		return nil, false
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	if deviceID != "" && DeviceIDFromPublicKey(pub) != deviceID {
+		return nil, false
+	}
+	return pub, true
+}
+
+// Save persists the identity. On platforms with OS secure storage the seed is
+// kept in the macOS Keychain or sealed with Windows DPAPI and only public
+// metadata is written to path. If OS protection is unavailable the seed falls
+// back to the legacy 0600 file format so the device stays usable.
 func (id *Identity) Save(path string) error {
 	if len(id.PrivateKey) != ed25519.PrivateKeySize {
 		return errors.New("identity: invalid private key")
@@ -150,13 +250,33 @@ func (id *Identity) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
+	seed := id.PrivateKey.Seed()
 	st := storedIdentity{
-		Version:    identityVersion,
-		DeviceID:   id.DeviceID,
-		Name:       id.Name,
-		PrivateKey: base64.StdEncoding.EncodeToString(id.PrivateKey.Seed()),
-		CreatedAt:  id.CreatedAt,
+		Version:   identityVersion,
+		DeviceID:  id.DeviceID,
+		Name:      id.Name,
+		CreatedAt: id.CreatedAt,
 	}
+	if p := activeProtector(); p != nil {
+		if blob, err := p.Seal(path, seed); err == nil {
+			st.KeyStore = p.Name()
+			st.ProtectedKey = encodeProtectedKey(blob)
+			return writeStoredIdentity(path, st)
+		}
+	}
+	st.KeyStore = keyStoreFile
+	st.PrivateKey = base64.StdEncoding.EncodeToString(seed)
+	return writeStoredIdentity(path, st)
+}
+
+func encodeProtectedKey(blob []byte) string {
+	if len(blob) == 0 {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(blob)
+}
+
+func writeStoredIdentity(path string, st storedIdentity) error {
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
