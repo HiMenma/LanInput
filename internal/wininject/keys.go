@@ -226,7 +226,7 @@ var ansiStrokes = [95]keyStroke{
 	// 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
 	{0x39, false, false}, {0x02, true, false}, {0x28, true, false}, {0x04, true, false},
 	{0x05, true, false}, {0x06, true, false}, {0x08, true, false}, {0x28, false, false},
-	{0x09, true, false}, {0x0A, true, false}, {0x09, true, false}, {0x0D, true, false},
+	{0x0A, true, false}, {0x0B, true, false}, {0x09, true, false}, {0x0D, true, false},
 	{0x33, false, false}, {0x0C, false, false}, {0x34, false, false}, {0x35, false, false},
 	// 0x30..0x3F: 0..9 : ; < = > ?
 	{0x0B, false, false}, {0x02, false, false}, {0x03, false, false}, {0x04, false, false},
@@ -242,7 +242,7 @@ var ansiStrokes = [95]keyStroke{
 	{0x19, true, false}, {0x10, true, false}, {0x13, true, false}, {0x1F, true, false},
 	{0x14, true, false}, {0x16, true, false}, {0x2F, true, false}, {0x11, true, false},
 	{0x2D, true, false}, {0x15, true, false}, {0x2C, true, false}, {0x1A, false, false},
-	{0x2C, false, false}, {0x1B, false, false}, {0x07, true, false}, {0x0C, true, false},
+	{0x2B, false, false}, {0x1B, false, false}, {0x07, true, false}, {0x0C, true, false},
 	// 0x60..0x6F: ` a..o
 	{0x29, false, false}, {0x1E, false, false}, {0x30, false, false}, {0x2E, false, false},
 	{0x20, false, false}, {0x12, false, false}, {0x21, false, false}, {0x22, false, false},
@@ -252,7 +252,7 @@ var ansiStrokes = [95]keyStroke{
 	{0x19, false, false}, {0x10, false, false}, {0x13, false, false}, {0x1F, false, false},
 	{0x14, false, false}, {0x16, false, false}, {0x2F, false, false}, {0x11, false, false},
 	{0x2D, false, false}, {0x15, false, false}, {0x2C, false, false}, {0x1A, true, false},
-	{0x2C, true, false}, {0x1B, true, false}, {0x29, true, false},
+	{0x2B, true, false}, {0x1B, true, false}, {0x29, true, false},
 }
 
 // ansiStroke resolves a printable US-ASCII character using the fixed hardware

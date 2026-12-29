@@ -92,6 +92,42 @@ func TestLayoutCapsInversionMatchesPhysicalShift(t *testing.T) {
 	}
 }
 
+func TestLayoutCacheEvictsWhenFull(t *testing.T) {
+	var c layoutCache
+	c.updateLayout(0, 0, 0x0409)
+
+	calls := 0
+	resolve := func(r rune, hkl uintptr) strokeEntry {
+		calls++
+		return strokeEntry{scan: uint16(r), ok: true}
+	}
+	for i := 0; i < maxLayoutCacheEntries; i++ {
+		if _, ok := c.resolve(rune(0x100+i), false, resolve); !ok {
+			t.Fatalf("resolve(%d) failed", i)
+		}
+	}
+	if calls != maxLayoutCacheEntries {
+		t.Fatalf("lookups = %d, want %d", calls, maxLayoutCacheEntries)
+	}
+
+	// One more distinct rune evicts the cache but keeps the new entry.
+	if _, ok := c.resolve(rune(0x100+maxLayoutCacheEntries), false, resolve); !ok {
+		t.Fatal("resolve after eviction failed")
+	}
+	if calls != maxLayoutCacheEntries+1 {
+		t.Fatalf("lookups after eviction = %d, want %d", calls, maxLayoutCacheEntries+1)
+	}
+	if len(c.entries) != 1 {
+		t.Fatalf("entries after eviction = %d, want 1", len(c.entries))
+	}
+	if _, ok := c.resolve(rune(0x100+maxLayoutCacheEntries), false, resolve); !ok {
+		t.Fatal("resolve of cached entry after eviction failed")
+	}
+	if calls != maxLayoutCacheEntries+1 {
+		t.Fatalf("cached lookup after eviction re-resolved: calls=%d", calls)
+	}
+}
+
 func TestLayoutCacheConcurrentAccess(t *testing.T) {
 	var c layoutCache
 	c.updateLayout(0, 0, 0x0409)

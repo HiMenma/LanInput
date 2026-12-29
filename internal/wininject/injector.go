@@ -197,6 +197,8 @@ type state struct {
 
 	moveX, moveY     float64
 	scrollX, scrollY float64
+	// zoomDetents accumulates fractional wheel notches from pinch zoom events.
+	zoomDetents float64
 }
 
 func newState(cfg Config, sk sink) *state {
@@ -226,6 +228,8 @@ func (s *state) inject(e protocol.InputEvent) error {
 		return s.mouseButton(e.Code, false)
 	case protocol.KindScroll:
 		return s.scroll(e)
+	case protocol.KindZoom:
+		return s.zoom(e)
 	default:
 		return nil
 	}
@@ -279,13 +283,16 @@ func (s *state) releaseAll() error {
 	s.buttonsHeld = 0
 	s.moveX, s.moveY = 0, 0
 	s.scrollX, s.scrollY = 0, 0
+	s.zoomDetents = 0
 	return firstErr
 }
 
 // modifierExtended reports whether a Windows modifier virtual key needs the
-// extended-key flag when injected. Left/right modifiers are never extended;
-// the Windows key is.
-func modifierExtended(vk uint16) bool { return vk == vkLWin || vk == vkRWin }
+// extended-key flag when injected. Right Ctrl, right Alt and the Windows keys
+// are extended keys (E0-prefixed scan codes); left modifiers are not.
+func modifierExtended(vk uint16) bool {
+	return vk == vkRControl || vk == vkRMenu || vk == vkLWin || vk == vkRWin
+}
 
 func (s *state) keyDown(e protocol.InputEvent) error {
 	k := protocol.Key(e.Code)
@@ -531,9 +538,51 @@ func (s *state) scroll(e protocol.InputEvent) error {
 	return s.sk.scroll(dx, dy)
 }
 
+// zoom converts trackpad pinch magnification into Ctrl+wheel, which is how
+// Windows applications implement zoom. Deltas accumulate until a whole wheel
+// notch is reached so small trackpad samples do not flood the input queue.
+func (s *state) zoom(e protocol.InputEvent) error {
+	delta := protocol.ClampZoomDelta(e.Y)
+	if delta == 0 {
+		return nil
+	}
+	s.zoomDetents += float64(delta) * zoomDetentsPerMagnification
+	if math.Abs(s.zoomDetents) < 1 {
+		return nil
+	}
+	detents := math.Trunc(s.zoomDetents)
+	s.zoomDetents -= detents
+	dy := clampInt32(detents * windowsWheelDelta)
+	if dy == 0 {
+		return nil
+	}
+
+	// Ctrl may already be held by the remote user; only synthesize it around
+	// the wheel event when it is not, so a held Ctrl is never released here.
+	if s.modsHeld[vkLControl] > 0 || s.modsHeld[vkRControl] > 0 {
+		return s.sk.scroll(0, dy)
+	}
+	if err := s.sk.key(vkLControl, false, false); err != nil {
+		return err
+	}
+	scrollErr := s.sk.scroll(0, dy)
+	if upErr := s.sk.key(vkLControl, false, true); upErr != nil {
+		// Ctrl may still be down; let keyUp/releaseAll clean it up.
+		s.keysHeld[vkLControl] = false
+		if scrollErr == nil {
+			scrollErr = upErr
+		}
+	}
+	return scrollErr
+}
+
 const (
-	windowsWheelDelta   = 120.0
-	desktopPollInterval = 250 * time.Millisecond
+	windowsWheelDelta = 120.0
+	// zoomDetentsPerMagnification maps a pinch magnification delta to wheel
+	// detents: 0.125 (12.5% scale change) is one notch, so a typical pinch
+	// yields a handful of zoom steps instead of a jump.
+	zoomDetentsPerMagnification = 8.0
+	desktopPollInterval         = 250 * time.Millisecond
 )
 
 func clampInt32(f float64) int32 {

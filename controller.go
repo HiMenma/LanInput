@@ -21,27 +21,28 @@ import (
 	"github.com/egoist/mygo"
 
 	"laninput/internal/capture"
+	"laninput/internal/clipboard"
 	"laninput/internal/discovery"
 	"laninput/internal/identity"
 	"laninput/internal/logging"
 	"laninput/internal/protocol"
 	"laninput/internal/sender"
+	"laninput/internal/shortcuts"
 	"laninput/internal/trust"
 )
 
 const (
-	maxLogLines     = 240
-	pairTimeout     = 130 * time.Second
-	onlineWindow    = 2 * time.Minute
-	inputQueueSize  = 4096
-	disconnectWait  = 5 * time.Second
-	initialBackoff  = 500 * time.Millisecond
-	maxBackoff      = 5 * time.Second
-	statsInterval   = 500 * time.Millisecond
-	permissionPoll  = 750 * time.Millisecond
-	connectTimeout  = 10 * time.Second
-	shortcutToggle  = "Ctrl+Alt+Space"
-	shortcutRelease = "Ctrl+Alt+Escape"
+	maxLogLines    = 240
+	pairTimeout    = 130 * time.Second
+	onlineWindow   = 2 * time.Minute
+	inputQueueSize = 4096
+	disconnectWait = 5 * time.Second
+	initialBackoff = 500 * time.Millisecond
+	maxBackoff     = 5 * time.Second
+	statsInterval  = 500 * time.Millisecond
+	permissionPoll = 750 * time.Millisecond
+	connectTimeout = 10 * time.Second
+	hotkeyDebounce = 400 * time.Millisecond
 )
 
 // EventStatusName is the broadcast event name used by the frontend.
@@ -106,7 +107,8 @@ type LogLine struct {
 	Message string `json:"message"`
 }
 
-// ShortcutInfo lists the shortcuts the app listens for.
+// ShortcutInfo lists the hotkeys currently configured on the controller.
+// Release is "" when the global release shortcut is disabled.
 type ShortcutInfo struct {
 	Toggle  string `json:"toggle"`
 	Release string `json:"release"`
@@ -140,25 +142,38 @@ type Controller struct {
 	deviceID    string
 	fingerprint string
 
-	mu            sync.Mutex
-	permissions   capture.Permissions
-	captureErr    string
-	discovered    map[string]discovery.Device
-	manual        []string
-	devices       []DeviceView
-	conn          ConnectionView
-	pairing       PairingView
-	lastError     string
-	pairActive    bool
-	pairWaitCh    chan bool
-	pairCancel    context.CancelFunc
-	pairCancelled bool
+	mu               sync.Mutex
+	shortcuts        shortcuts.Config
+	releaseChord     shortcuts.Chord
+	toggleChord      shortcuts.Chord
+	shortcutsPath    string
+	regToggle        string
+	regRelease       string
+	lastToggleKey    time.Time
+	registerHotkey   func(acc string, fn func()) error
+	unregisterHotkey func(acc string)
+	permissions      capture.Permissions
+	captureErr       string
+	discovered       map[string]discovery.Device
+	manual           []string
+	devices          []DeviceView
+	conn             ConnectionView
+	pairing          PairingView
+	lastError        string
+	pairActive       bool
+	pairWaitCh       chan bool
+	pairCancel       context.CancelFunc
+	pairCancelled    bool
 
 	connCancel context.CancelFunc
 	connDone   chan struct{}
 	sess       *sender.Session
 	connTarget sender.Target
 	connKey    string
+
+	// clipBackend is the local clipboard used for session clipboard sync.
+	// Tests may inject a fake; nil uses the platform backend.
+	clipBackend clipboard.Backend
 
 	eventsSent    atomic.Uint64
 	eventsDropped atomic.Uint64
@@ -201,9 +216,10 @@ func NewController() (*Controller, error) {
 	hostname = strings.TrimSpace(hostname)
 
 	c := &Controller{
-		dataDir:    dataDir,
-		manualPath: filepath.Join(dataDir, "manual.json"),
-		discovered: make(map[string]discovery.Device),
+		dataDir:       dataDir,
+		manualPath:    filepath.Join(dataDir, "manual.json"),
+		shortcutsPath: filepath.Join(dataDir, "shortcuts.json"),
+		discovered:    make(map[string]discovery.Device),
 	}
 	log, err := logging.New(filepath.Join(dataDir, "sender.log"), c.onLogLine)
 	if err != nil {
@@ -229,6 +245,12 @@ func NewController() (*Controller, error) {
 	c.fingerprint = id.Fingerprint()
 	c.permissions = capture.CheckPermissions()
 	c.conn = ConnectionView{State: "disconnected"}
+	cfg, err := shortcuts.LoadFile(c.shortcutsPath)
+	if err != nil {
+		log.Warnf("load shortcuts config failed, using defaults: %v", err)
+		cfg = shortcuts.DefaultConfig()
+	}
+	c.applyShortcutsConfig(cfg)
 	c.loadManual()
 	c.mu.Lock()
 	c.rebuildDevicesLocked()
@@ -290,6 +312,7 @@ func (c *Controller) start() {
 func (c *Controller) shutdown() {
 	c.shutOnce.Do(func() {
 		c.log.Infof("shutting down")
+		c.stopGlobalShortcuts()
 		_ = c.Disconnect()
 
 		c.mu.Lock()
@@ -473,6 +496,7 @@ func (c *Controller) PairDevice(key string) error {
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
+		started := time.Now()
 		peer, err := sender.Pair(pairCtx, c.id, endpoint, sender.PairCallbacks{
 			OnChallenge: func(ctx context.Context, code string, info protocol.DeviceInfo) (bool, error) {
 				c.mu.Lock()
@@ -551,13 +575,13 @@ func (c *Controller) PairDevice(key string) error {
 		}
 		if err != nil {
 			if cancelled {
-				c.log.Infof("pairing cancelled")
+				c.log.Infof("pairing with %q cancelled after %s", displayName, time.Since(started).Round(time.Millisecond))
 			} else {
-				c.log.Warnf("%s", failMsg)
+				c.log.Warnf("pairing with %q (%s) failed after %s: %v", displayName, endpoint, time.Since(started).Round(time.Millisecond), err)
 			}
 			return
 		}
-		c.log.Infof("pairing complete: %q (%s) added to trust store", peer.Name, shortFP(peer.Fingerprint))
+		c.log.Infof("pairing complete with %q (%s) in %s", peer.Name, shortFP(peer.Fingerprint), time.Since(started).Round(time.Millisecond))
 		if connErr := c.ConnectDevice(peer.Fingerprint); connErr != nil {
 			c.log.Warnf("auto-connect after pairing failed: %v", connErr)
 		}
@@ -782,26 +806,36 @@ func (c *Controller) Disconnect() error {
 	return nil
 }
 
+func nextBackoff(d time.Duration) time.Duration {
+	d *= 2
+	if d > maxBackoff {
+		return maxBackoff
+	}
+	return d
+}
+
 func (c *Controller) runConnection(ctx context.Context, target sender.Target, key string, done chan struct{}) {
 	defer close(done)
 	backoff := initialBackoff
 	first := true
+	attempt := 0
 	for {
 		if !first {
+			c.log.Infof("reconnecting to %q (%s) in %s (attempt %d)", target.Name, target.Endpoint, backoff, attempt+1)
+			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(backoff):
+			case <-timer.C:
 			}
-			backoff *= 2
-			if backoff > maxBackoff {
-				backoff = maxBackoff
-			}
+			backoff = nextBackoff(backoff)
 		}
 		first = false
 		if ctx.Err() != nil {
 			return
 		}
+		attempt++
 		if !c.updateConn(done, func(v *ConnectionView) {
 			v.State = "connecting"
 			v.DeviceKey = key
@@ -819,7 +853,7 @@ func (c *Controller) runConnection(ctx context.Context, target sender.Target, ke
 			if ctx.Err() != nil {
 				return
 			}
-			c.log.Warnf("connect to %q (%s) failed: %v", target.Name, target.Endpoint, err)
+			c.log.Warnf("connect attempt %d to %q (%s) failed: %v", attempt, target.Name, target.Endpoint, err)
 			if fatalDialError(err) {
 				c.updateConn(done, func(v *ConnectionView) {
 					v.State = "error"
@@ -841,6 +875,7 @@ func (c *Controller) runConnection(ctx context.Context, target sender.Target, ke
 		}
 
 		backoff = initialBackoff
+		attempt = 0
 		c.mu.Lock()
 		if c.connDone != done || ctx.Err() != nil {
 			c.mu.Unlock()
@@ -865,8 +900,12 @@ func (c *Controller) runConnection(ctx context.Context, target sender.Target, ke
 			c.log.Warnf("update peer endpoint: %v", err)
 		}
 
+		sessCtx, sessCancel := context.WithCancel(ctx)
+		c.startClipboardSync(sessCtx, sess)
+
 		select {
 		case <-ctx.Done():
+			sessCancel()
 			c.mu.Lock()
 			if c.sess == sess {
 				c.sess = nil
@@ -875,6 +914,7 @@ func (c *Controller) runConnection(ctx context.Context, target sender.Target, ke
 			_ = sess.Close()
 			return
 		case <-sess.Done():
+			sessCancel()
 			c.stopControlForSession(sess)
 			c.mu.Lock()
 			if c.connDone == done && c.sess == sess {
@@ -897,6 +937,33 @@ func (c *Controller) runConnection(ctx context.Context, target sender.Target, ke
 			continue
 		}
 	}
+}
+
+// startClipboardSync wires the local clipboard to sess for the lifetime of
+// ctx. Local changes are sent to the receiver and received text is applied
+// locally; content hashes suppress echoes in both directions.
+func (c *Controller) startClipboardSync(ctx context.Context, sess *sender.Session) {
+	backend := c.clipBackend
+	if backend == nil {
+		backend = clipboard.New()
+	}
+	syncer := clipboard.NewSyncer(backend, sess.SendClipboard, func(format string, args ...any) {
+		c.log.Warnf(format, args...)
+	})
+	sess.SetClipboardHandler(func(text string) {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := syncer.HandleRemote(text); err != nil {
+			c.log.Warnf("apply remote clipboard: %v", err)
+		}
+	})
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer sess.SetClipboardHandler(nil)
+		syncer.Run(ctx, clipboard.DefaultPollInterval)
+	}()
 }
 
 func fatalDialError(err error) bool {
@@ -968,7 +1035,7 @@ func (c *Controller) StartControl() error {
 			return
 		default:
 		}
-		if ev.Kind == protocol.KindMouseMove || ev.Kind == protocol.KindScroll {
+		if ev.Kind == protocol.KindMouseMove || ev.Kind == protocol.KindScroll || ev.Kind == protocol.KindZoom {
 			c.eventsDropped.Add(1)
 			return
 		}
@@ -1108,8 +1175,10 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 		case <-ctx.Done():
 			return
 		case ev := <-ch:
-			if isReleaseChord(ev) {
-				c.log.Infof("release hotkey pressed (%s)", shortcutRelease)
+			// Drain remaining events and stop capture when the release chord or
+			// the toggle chord arrives inside the captured stream (swallowed).
+			if c.matchesReleaseChord(ev) {
+				c.log.Infof("release hotkey pressed (%s)", c.currentShortcuts().Release)
 				go func() { _ = c.StopControl() }()
 				for {
 					select {
@@ -1119,8 +1188,19 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 					}
 				}
 			}
+			if c.matchesToggleChord(ev) {
+				c.log.Infof("toggle hotkey pressed during capture (%s)", c.currentShortcuts().Toggle)
+				c.triggerToggleShortcut()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ch:
+					}
+				}
+			}
 			if err := sess.SendInput(ev); err != nil {
-				c.log.Warnf("send input: %v", err)
+				c.log.Warnf("send input (kind=%d): %v", ev.Kind, err)
 				go func() { _ = c.StopControl() }()
 				return
 			}
@@ -1129,6 +1209,8 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 	}
 }
 
+// isReleaseChord reports whether ev is one of the default release chords
+// (Ctrl+Alt+Escape or Ctrl+Alt+Space).
 func isReleaseChord(ev protocol.InputEvent) bool {
 	if ev.Kind != protocol.KindKeyDown {
 		return false
@@ -1138,6 +1220,225 @@ func isReleaseChord(ev protocol.InputEvent) bool {
 	}
 	code := protocol.Key(ev.Code)
 	return code == protocol.KeySpace || code == protocol.KeyEscape
+}
+
+func (c *Controller) matchesReleaseChord(ev protocol.InputEvent) bool {
+	c.mu.Lock()
+	ch := c.releaseChord
+	c.mu.Unlock()
+	return ch.Matches(ev)
+}
+
+func (c *Controller) matchesToggleChord(ev protocol.InputEvent) bool {
+	c.mu.Lock()
+	ch := c.toggleChord
+	c.mu.Unlock()
+	return ch.Matches(ev)
+}
+
+// GetShortcuts returns the current hotkey configuration.
+func (c *Controller) GetShortcuts() ShortcutInfo {
+	return c.currentShortcuts()
+}
+
+func (c *Controller) currentShortcuts() ShortcutInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return ShortcutInfo{Toggle: c.shortcuts.Toggle, Release: c.shortcuts.Release}
+}
+
+// UpdateShortcuts validates, registers and persists the toggle hotkey and the
+// optional global release hotkey (empty string disables it).
+func (c *Controller) UpdateShortcuts(toggle, release string) error {
+	next, err := shortcuts.Validate(toggle, release)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	prev := c.shortcuts
+	regToggle := c.regToggle
+	c.mu.Unlock()
+
+	if prev == next && regToggle != "" {
+		return nil
+	}
+
+	if err := c.applyShortcutRegistration(prev, next); err != nil {
+		c.log.Warnf("update global shortcuts failed: %v", err)
+		return err
+	}
+	if err := shortcuts.SaveFile(c.shortcutsPath, next); err != nil {
+		_ = c.applyShortcutRegistration(next, prev)
+		return fmt.Errorf("保存快捷键配置失败：%w", err)
+	}
+
+	c.mu.Lock()
+	c.applyShortcutsConfig(next)
+	c.mu.Unlock()
+	c.log.Infof("shortcuts updated: toggle=%s release=%s", next.Toggle, displayRelease(next.Release))
+	c.emit()
+	return nil
+}
+
+func displayRelease(release string) string {
+	if release == "" {
+		return "off"
+	}
+	return release
+}
+
+func (c *Controller) applyShortcutsConfig(cfg shortcuts.Config) {
+	t, _ := shortcuts.Parse(cfg.Toggle)
+	var r shortcuts.Chord
+	if cfg.Release != "" {
+		r, _ = shortcuts.Parse(cfg.Release)
+	}
+	c.shortcuts = cfg
+	c.toggleChord = t
+	c.releaseChord = r
+}
+
+// startGlobalShortcuts registers the persisted shortcuts with the OS. Called
+// from App.WhenReady once the MyGo backend is running.
+func (c *Controller) startGlobalShortcuts() {
+	c.mu.Lock()
+	if c.registerHotkey == nil {
+		c.registerHotkey = mygo.GlobalShortcut.Register
+	}
+	if c.unregisterHotkey == nil {
+		c.unregisterHotkey = mygo.GlobalShortcut.Unregister
+	}
+	cfg := c.shortcuts
+	c.mu.Unlock()
+
+	if err := c.applyShortcutRegistration(shortcuts.Config{}, cfg); err != nil {
+		c.log.Warnf("register configured shortcuts failed (%v); falling back to defaults", err)
+		def := shortcuts.DefaultConfig()
+		if err := c.applyShortcutRegistration(shortcuts.Config{}, def); err != nil {
+			c.log.Warnf("register default shortcuts failed: %v", err)
+		} else {
+			c.mu.Lock()
+			c.applyShortcutsConfig(def)
+			c.mu.Unlock()
+			c.emit()
+		}
+	}
+}
+
+// stopGlobalShortcuts releases every hotkey this controller registered.
+func (c *Controller) stopGlobalShortcuts() {
+	c.mu.Lock()
+	unreg := c.unregisterHotkey
+	tog, rel := c.regToggle, c.regRelease
+	c.regToggle, c.regRelease = "", ""
+	c.mu.Unlock()
+	if unreg == nil {
+		return
+	}
+	if tog != "" {
+		unreg(tog)
+	}
+	if rel != "" {
+		unreg(rel)
+	}
+}
+
+// applyShortcutRegistration switches OS hotkeys from prev to next, rolling back
+// to prev on failure.
+func (c *Controller) applyShortcutRegistration(prev, next shortcuts.Config) error {
+	c.mu.Lock()
+	reg := c.registerHotkey
+	unreg := c.unregisterHotkey
+	oldRegTog, oldRegRel := c.regToggle, c.regRelease
+	c.regToggle, c.regRelease = "", ""
+	c.mu.Unlock()
+
+	if unreg != nil {
+		if oldRegTog != "" {
+			unreg(oldRegTog)
+		}
+		if oldRegRel != "" && oldRegRel != oldRegTog {
+			unreg(oldRegRel)
+		}
+	}
+	if reg == nil {
+		// Controller used in unit tests without an OS backend.
+		c.mu.Lock()
+		c.regToggle, c.regRelease = next.Toggle, next.Release
+		c.mu.Unlock()
+		return nil
+	}
+
+	regTog, regRel, err := c.registerPair(next, reg)
+	if err != nil {
+		if unreg != nil {
+			if regTog != "" {
+				unreg(regTog)
+			}
+			if regRel != "" {
+				unreg(regRel)
+			}
+		}
+		// Restore previous registrations best-effort.
+		if prev.Toggle != "" {
+			rbTog, rbRel, rbErr := c.registerPair(prev, reg)
+			if rbErr == nil {
+				c.mu.Lock()
+				c.regToggle, c.regRelease = rbTog, rbRel
+				c.mu.Unlock()
+			}
+		}
+		return err
+	}
+	c.mu.Lock()
+	c.regToggle, c.regRelease = regTog, regRel
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Controller) registerPair(cfg shortcuts.Config, reg func(string, func()) error) (string, string, error) {
+	tog := cfg.Toggle
+	if err := reg(tog, func() { c.triggerToggleShortcut() }); err != nil {
+		return "", "", fmt.Errorf("切换热键 %s 注册失败（可能被系统或其他应用占用）：%w", tog, err)
+	}
+	var rel string
+	if cfg.Release != "" {
+		rel = cfg.Release
+		if err := reg(rel, func() { c.triggerReleaseShortcut() }); err != nil {
+			return tog, "", fmt.Errorf("释放热键 %s 注册失败（可能被系统或其他应用占用）：%w", rel, err)
+		}
+	}
+	return tog, rel, nil
+}
+
+func (c *Controller) triggerToggleShortcut() {
+	c.mu.Lock()
+	now := time.Now()
+	if now.Sub(c.lastToggleKey) < hotkeyDebounce {
+		c.mu.Unlock()
+		return
+	}
+	c.lastToggleKey = now
+	tog := c.shortcuts.Toggle
+	c.mu.Unlock()
+	go func() {
+		if err := c.ToggleControl(); err != nil {
+			c.log.Infof("hotkey %s: %v", tog, err)
+		}
+	}()
+}
+
+func (c *Controller) triggerReleaseShortcut() {
+	c.mu.Lock()
+	capturing := c.capturing
+	rel := c.shortcuts.Release
+	c.mu.Unlock()
+	if !capturing {
+		return
+	}
+	c.log.Infof("release hotkey pressed (%s)", rel)
+	go func() { _ = c.StopControl() }()
 }
 
 // ToggleControl starts control when connected or stops it when active.
@@ -1324,8 +1625,8 @@ func (c *Controller) snapshot() AppState {
 		Connection:  c.conn,
 		Pairing:     c.pairing,
 		Shortcuts: ShortcutInfo{
-			Toggle:  shortcutToggle,
-			Release: shortcutRelease,
+			Toggle:  c.shortcuts.Toggle,
+			Release: c.shortcuts.Release,
 		},
 		LastError: c.lastError,
 	}

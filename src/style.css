@@ -1239,6 +1239,83 @@ input {
   color: var(--ink-soft);
 }
 
+.shortcut-bar #shortcut-settings-open {
+  margin-left: auto;
+}
+
+.shortcut-disabled {
+  font-style: italic;
+  color: var(--muted);
+}
+
+.shortcut-ticket {
+  width: min(480px, 100%);
+}
+
+.shortcut-hint {
+  margin: 0 0 16px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+
+.shortcut-field {
+  display: block;
+  margin-bottom: 12px;
+}
+
+.shortcut-field .micro-label {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.shortcut-release-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.shortcut-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink);
+  outline: none;
+  cursor: pointer;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.shortcut-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.shortcut-input::placeholder {
+  font-family: var(--font-ui);
+  color: var(--muted);
+}
+
+.shortcut-error {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--accent-text);
+  overflow-wrap: anywhere;
+}
+
+.shortcut-actions {
+  justify-content: space-between;
+}
+
+.shortcut-actions #shortcut-cancel {
+  margin-left: auto;
+}
+
 .log-panel {
   display: flex;
   flex-direction: column;

@@ -348,6 +348,35 @@ func TestMetaAsWindowsKey(t *testing.T) {
 	expectOps(t, sk, "key:005b:true:false", "key:0052:false:false", "key:0052:false:true", "key:005b:true:true")
 }
 
+func TestRightModifiersUseExtendedFlag(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	must(t, inj.SetActive(true))
+
+	// Right Ctrl and right Alt are extended keys on Windows.
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyRightCtrl)}))
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeyRightCtrl)}))
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyRightAlt)}))
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeyRightAlt)}))
+	expectOps(t, sk,
+		"key:00a3:true:false", "key:00a3:true:true",
+		"key:00a5:true:false", "key:00a5:true:true",
+	)
+}
+
+func TestTextPunctuationUsesCorrectScanCodes(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	must(t, inj.SetActive(true))
+
+	// Regression test for parentheses, backslash and pipe scan codes.
+	typeText(t, inj, "()\\|")
+	expectOps(t, sk,
+		"scan:002a:false:false", "scan:000a:false:false", "scan:000a:false:true", "scan:002a:false:true", // (
+		"scan:002a:false:false", "scan:000b:false:false", "scan:000b:false:true", "scan:002a:false:true", // )
+		"scan:002b:false:false", "scan:002b:false:true", // \
+		"scan:002a:false:false", "scan:002b:false:false", "scan:002b:false:true", "scan:002a:false:true", // |
+	)
+}
+
 func TestUnmappableRuneFallback(t *testing.T) {
 	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
 	must(t, inj.SetActive(true))
@@ -407,24 +436,40 @@ func TestANSIStrokeTableAndAltCodes(t *testing.T) {
 			t.Fatalf("ansiStroke(%q) = %+v, %t", r, st, ok)
 		}
 	}
-	checks := []struct {
-		r     rune
-		scan  uint16
-		shift bool
-	}{
-		{'a', 0x1e, false}, {'A', 0x1e, true}, {'z', 0x2c, false}, {'Z', 0x2c, true},
-		{'0', 0x0b, false}, {')', 0x0a, true}, {' ', 0x39, false},
-		{'-', 0x0c, false}, {'_', 0x0c, true}, {'=', 0x0d, false}, {'+', 0x0d, true},
-		{'[', 0x1a, false}, {'{', 0x1a, true}, {'\\', 0x2c, false}, {'|', 0x2c, true},
-		{';', 0x27, false}, {':', 0x27, true}, {'\'', 0x28, false}, {'"', 0x28, true},
-		{',', 0x33, false}, {'<', 0x33, true}, {'.', 0x34, false}, {'>', 0x34, true},
-		{'/', 0x35, false}, {'?', 0x35, true}, {'`', 0x29, false}, {'~', 0x29, true},
+	// Canonical US Set 1 scan codes: every printable ASCII character must map
+	// to the physical key and Shift state that produces it.
+	usLayout := map[uint16][2]rune{
+		0x29: {'`', '~'},
+		0x02: {'1', '!'}, 0x03: {'2', '@'}, 0x04: {'3', '#'}, 0x05: {'4', '$'},
+		0x06: {'5', '%'}, 0x07: {'6', '^'}, 0x08: {'7', '&'}, 0x09: {'8', '*'},
+		0x0a: {'9', '('}, 0x0b: {'0', ')'}, 0x0c: {'-', '_'}, 0x0d: {'=', '+'},
+		0x10: {'q', 'Q'}, 0x11: {'w', 'W'}, 0x12: {'e', 'E'}, 0x13: {'r', 'R'},
+		0x14: {'t', 'T'}, 0x15: {'y', 'Y'}, 0x16: {'u', 'U'}, 0x17: {'i', 'I'},
+		0x18: {'o', 'O'}, 0x19: {'p', 'P'}, 0x1a: {'[', '{'}, 0x1b: {']', '}'},
+		0x1e: {'a', 'A'}, 0x1f: {'s', 'S'}, 0x20: {'d', 'D'}, 0x21: {'f', 'F'},
+		0x22: {'g', 'G'}, 0x23: {'h', 'H'}, 0x24: {'j', 'J'}, 0x25: {'k', 'K'},
+		0x26: {'l', 'L'}, 0x27: {';', ':'}, 0x28: {'\'', '"'}, 0x2b: {'\\', '|'},
+		0x2c: {'z', 'Z'}, 0x2d: {'x', 'X'}, 0x2e: {'c', 'C'}, 0x2f: {'v', 'V'},
+		0x30: {'b', 'B'}, 0x31: {'n', 'N'}, 0x32: {'m', 'M'}, 0x33: {',', '<'},
+		0x34: {'.', '>'}, 0x35: {'/', '?'}, 0x39: {' ', ' '},
 	}
-	for _, c := range checks {
-		st, ok := ansiStroke(c.r)
-		if !ok || st.scan != c.scan || st.shift != c.shift {
-			t.Fatalf("ansiStroke(%q) = %+v, %t; want scan=%04x shift=%t", c.r, st, ok, c.scan, c.shift)
+	checked := 0
+	for scan, pair := range usLayout {
+		st, ok := ansiStroke(pair[0])
+		if !ok || st.scan != scan || st.shift || st.extended {
+			t.Fatalf("ansiStroke(%q) = %+v, %t; want scan=%04x shift=false", pair[0], st, ok, scan)
 		}
+		checked++
+		if pair[1] != pair[0] {
+			st, ok := ansiStroke(pair[1])
+			if !ok || st.scan != scan || !st.shift || st.extended {
+				t.Fatalf("ansiStroke(%q) = %+v, %t; want scan=%04x shift=true", pair[1], st, ok, scan)
+			}
+			checked++
+		}
+	}
+	if checked != 95 {
+		t.Fatalf("checked %d ASCII characters, want 95", checked)
 	}
 	if _, ok := ansiStroke('你'); ok {
 		t.Fatal("non-ASCII rune should not resolve via ANSI table")
@@ -474,6 +519,58 @@ func TestMouseAccumulationAndRelease(t *testing.T) {
 	if err := inj.Inject(protocol.InputEvent{Kind: protocol.KindMouseDown, Code: 99}); err == nil {
 		t.Fatal("invalid mouse button should fail")
 	}
+	expectOps(t, sk)
+}
+
+func TestZoomInjectsCtrlWheel(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	must(t, inj.SetActive(true))
+
+	// 0.125 magnification is one wheel notch; Ctrl wraps the wheel event.
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindZoom, Y: 0.125}))
+	expectOps(t, sk, "key:00a2:false:false", "scroll:0:120", "key:00a2:false:true")
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindZoom, Y: -0.125}))
+	expectOps(t, sk, "key:00a2:false:false", "scroll:0:-120", "key:00a2:false:true")
+
+	// Small deltas accumulate until a full notch is reached: 0.05 * 8 = 0.4
+	// detents each, so the third event crosses 1 and leaves 0.2 carried.
+	for i := 0; i < 2; i++ {
+		must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindZoom, Y: 0.05}))
+	}
+	expectOps(t, sk)
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindZoom, Y: 0.05}))
+	expectOps(t, sk, "key:00a2:false:false", "scroll:0:120", "key:00a2:false:true")
+
+	// Out-of-range deltas are clamped to MaxZoomDelta (4 notches per event).
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindZoom, Y: 99}))
+	expectOps(t, sk, "key:00a2:false:false", "scroll:0:480", "key:00a2:false:true")
+}
+
+func TestZoomReusesHeldCtrl(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	must(t, inj.SetActive(true))
+
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyLeftCtrl)}))
+	expectOps(t, sk, "key:00a2:false:false")
+	// Ctrl is already down, so the zoom only adds the wheel event.
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindZoom, Y: 0.125}))
+	expectOps(t, sk, "scroll:0:120")
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeyLeftCtrl)}))
+	expectOps(t, sk, "key:00a2:false:true")
+}
+
+func TestZoomAccumulatorClearedOnReleaseAll(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	must(t, inj.SetActive(true))
+
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindZoom, Y: 0.05})) // 0.4 detent carried
+	expectOps(t, sk)
+	must(t, inj.ReleaseAll())
+	expectOps(t, sk)
+	// Without the reset the two events below would cross one notch (1.2);
+	// after the reset they only reach 0.8.
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindZoom, Y: 0.05}))
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindZoom, Y: 0.05}))
 	expectOps(t, sk)
 }
 

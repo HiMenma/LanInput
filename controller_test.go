@@ -4,6 +4,9 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +18,8 @@ import (
 	"laninput/internal/logging"
 	"laninput/internal/protocol"
 	"laninput/internal/receiver"
+	"laninput/internal/sender"
+	"laninput/internal/shortcuts"
 	"laninput/internal/trust"
 )
 
@@ -387,5 +392,224 @@ func TestControllerPairConnectSendAndForget(t *testing.T) {
 	})
 	if ctrl.store.IsTrusted(rid.Fingerprint()) {
 		t.Fatal("forgotten device is still trusted")
+	}
+}
+
+func newTestControllerForShortcuts(t *testing.T) *Controller {
+	t.Helper()
+	dir := t.TempDir()
+	log, err := logging.New(filepath.Join(dir, "test.log"), nil)
+	if err != nil {
+		t.Fatalf("logging.New: %v", err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	c := &Controller{
+		log:           log,
+		dataDir:       dir,
+		shortcutsPath: filepath.Join(dir, "shortcuts.json"),
+	}
+	c.applyShortcutsConfig(shortcuts.DefaultConfig())
+	return c
+}
+
+func TestUpdateShortcutsPersistsAndRollsBack(t *testing.T) {
+	c := newTestControllerForShortcuts(t)
+	var registered []string
+	var unregistered []string
+	blocked := map[string]bool{}
+	c.registerHotkey = func(acc string, _ func()) error {
+		if blocked[acc] {
+			return errors.New("already in use")
+		}
+		registered = append(registered, acc)
+		return nil
+	}
+	c.unregisterHotkey = func(acc string) {
+		unregistered = append(unregistered, acc)
+	}
+
+	if err := c.UpdateShortcuts("ctrl+alt+space", "Ctrl+Alt+F9"); err != nil {
+		t.Fatalf("UpdateShortcuts valid: %v", err)
+	}
+	cfg, err := shortcuts.LoadFile(c.shortcutsPath)
+	if err != nil || cfg.Toggle != "Ctrl+Alt+Space" || cfg.Release != "Ctrl+Alt+F9" {
+		t.Fatalf("persisted cfg = %+v err=%v", cfg, err)
+	}
+
+	// Format validation failures do not touch OS registrations or disk.
+	if err := c.UpdateShortcuts("Space", "Ctrl+Alt+F9"); err == nil {
+		t.Fatal("modifierless shortcut must be rejected")
+	}
+	// Conflict between toggle and release must be rejected.
+	if err := c.UpdateShortcuts("Ctrl+Alt+P", "Ctrl+Alt+P"); err == nil {
+		t.Fatal("toggle/release conflict must be rejected")
+	}
+
+	// Release registration failure must roll back to the previous pair.
+	blocked["Ctrl+Alt+F10"] = true
+	if err := c.UpdateShortcuts("Ctrl+Alt+P", "Ctrl+Alt+F10"); err == nil {
+		t.Fatal("blocked release hotkey must return error")
+	}
+	got := c.GetShortcuts()
+	if got.Toggle != "Ctrl+Alt+Space" || got.Release != "Ctrl+Alt+F9" {
+		t.Fatalf("shortcuts after rollback = %+v", got)
+	}
+
+	// Empty release disables the release hotkey.
+	if err := c.UpdateShortcuts("Ctrl+Alt+P", ""); err != nil {
+		t.Fatalf("disable release shortcut: %v", err)
+	}
+	got = c.GetShortcuts()
+	if got.Toggle != "Ctrl+Alt+P" || got.Release != "" {
+		t.Fatalf("shortcuts after disabling release = %+v", got)
+	}
+	t.Logf("registered=%v unregistered=%v", registered, unregistered)
+}
+
+func TestNextBackoffCaps(t *testing.T) {
+	got := []time.Duration{initialBackoff}
+	for i := 0; i < 6; i++ {
+		got = append(got, nextBackoff(got[len(got)-1]))
+	}
+	want := []time.Duration{
+		500 * time.Millisecond,
+		1 * time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		5 * time.Second,
+		5 * time.Second,
+		5 * time.Second,
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("backoff[%d] = %v, want %v (full schedule %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestFatalDialError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"untrusted", &sender.RejectedError{Reason: "untrusted device"}, true},
+		{"busy", &sender.RejectedError{Reason: "busy: another control session is active"}, false},
+		{"fingerprint mismatch", errors.New("tls handshake with 192.168.2.106:42051: secure: server fingerprint mismatch (got abc...)"), true},
+		{"timeout", errors.New("dial 192.168.2.106:42051: i/o timeout"), false},
+	}
+	for _, tc := range cases {
+		if got := fatalDialError(tc.err); got != tc.want {
+			t.Errorf("%s: fatalDialError = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestControllerReconnectBackoffAndRecovery(t *testing.T) {
+	t.Setenv("LANINPUT_DATA_DIR", filepath.Join(t.TempDir(), "sender"))
+	rid, err := identity.Generate("WinReconnect")
+	if err != nil {
+		t.Fatalf("receiver identity: %v", err)
+	}
+	rstore, err := trust.Load(filepath.Join(t.TempDir(), "peers.json"))
+	if err != nil {
+		t.Fatalf("receiver trust: %v", err)
+	}
+	inj := &testInjector{}
+	recvLog := logging.NewMemory(nil)
+
+	// Reserve a local port and release it so the first dial fails fast.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := fmt.Sprintf("127.0.0.1:%d", port)
+
+	ctrl, err := NewController()
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	ctrlCtx, ctrlCancel := context.WithCancel(context.Background())
+	ctrl.ctx = ctrlCtx
+	ctrl.cancel = ctrlCancel
+	defer ctrl.shutdown()
+
+	if err := rstore.Add(trust.Peer{Fingerprint: ctrl.fingerprint, Name: ctrl.deviceName, Role: protocol.RoleSender}); err != nil {
+		t.Fatalf("receiver trust add: %v", err)
+	}
+
+	var logMu sync.Mutex
+	var logLines []string
+	ctrl.log.SetHook(func(line string) {
+		logMu.Lock()
+		logLines = append(logLines, line)
+		logMu.Unlock()
+		ctrl.onLogLine(line)
+	})
+	hasLog := func(sub string) bool {
+		logMu.Lock()
+		defer logMu.Unlock()
+		for _, line := range logLines {
+			if strings.Contains(line, sub) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if err := ctrl.store.Add(trust.Peer{
+		Fingerprint: rid.Fingerprint(),
+		Name:        "WinReconnect",
+		Role:        protocol.RoleReceiver,
+		Endpoint:    endpoint,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.mu.Lock()
+	ctrl.rebuildDevicesLocked()
+	ctrl.mu.Unlock()
+
+	if err := ctrl.ConnectDevice(rid.Fingerprint()); err != nil {
+		t.Fatalf("ConnectDevice: %v", err)
+	}
+	waitFor(t, 3*time.Second, "failed dial and backoff log", func() bool {
+		return ctrl.GetState().Connection.State == "reconnecting" && hasLog("connect attempt 1") && hasLog("reconnecting to")
+	})
+
+	recvCtx, recvCancel := context.WithCancel(context.Background())
+	defer recvCancel()
+	srv := receiver.New(rid, rstore, inj, receiver.Config{Host: "127.0.0.1", Port: port}, recvLog)
+	if err := srv.Start(recvCtx); err != nil {
+		t.Fatalf("receiver start: %v", err)
+	}
+	defer srv.Close()
+	waitFor(t, 8*time.Second, "controller connected after receiver starts", func() bool {
+		return ctrl.GetState().Connection.State == "connected"
+	})
+	firstSession := ctrl.GetState().Connection.SessionID
+
+	// Drop the session from the receiver side; the controller must reconnect
+	// automatically once the receiver listens again.
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "controller notices dropped session", func() bool {
+		return ctrl.GetState().Connection.State == "reconnecting" && hasLog("session with") && hasLog("ended")
+	})
+	srv2 := receiver.New(rid, rstore, inj, receiver.Config{Host: "127.0.0.1", Port: port}, recvLog)
+	if err := srv2.Start(recvCtx); err != nil {
+		t.Fatalf("receiver restart: %v", err)
+	}
+	defer srv2.Close()
+	waitFor(t, 8*time.Second, "controller reconnected", func() bool {
+		st := ctrl.GetState()
+		return st.Connection.State == "connected" && st.Connection.SessionID != "" && st.Connection.SessionID != firstSession
+	})
+	if !hasLog("reconnecting to") {
+		t.Fatal("missing reconnect backoff log")
 	}
 }

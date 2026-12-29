@@ -18,20 +18,30 @@ import (
 )
 
 type recInjector struct {
-	mu         sync.Mutex
-	active     bool
-	activeLog  []bool
-	events     []protocol.InputEvent
-	releases   int
-	injectCall int
+	mu           sync.Mutex
+	active       bool
+	activeLog    []bool
+	events       []protocol.InputEvent
+	releases     int
+	injectCall   int
+	failActivate bool
 }
 
 func (r *recInjector) SetActive(active bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if active && r.failActivate {
+		return errors.New("no session agent connected")
+	}
 	r.active = active
 	r.activeLog = append(r.activeLog, active)
 	return nil
+}
+
+func (r *recInjector) setFailActivate(fail bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failActivate = fail
 }
 
 func (r *recInjector) Inject(ev protocol.InputEvent) error {
@@ -420,4 +430,106 @@ func TestSessionHeartbeatUsesConfiguredInterval(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < 400*time.Millisecond {
 		t.Fatalf("heartbeat arrived after %v, faster than the configured 500ms interval", elapsed)
 	}
+}
+
+// TestPairingTimeoutRejects verifies that a pairing request that the receiver
+// never approves ends with a clear timeout result, writes no trust entry and
+// clears the pending list.
+func TestPairingTimeoutRejects(t *testing.T) {
+	dir := t.TempDir()
+	serverID, err := identity.LoadOrCreate(filepath.Join(dir, "receiver-identity.json"), "Test Windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTrust, err := trust.Load(filepath.Join(dir, "receiver-peers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := receiver.New(serverID, serverTrust, nil, receiver.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		AllowPairing: true,
+		PairTimeout:  250 * time.Millisecond,
+	}, logging.NewMemory(nil))
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	senderID, err := identity.Generate("Timeout Mac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, err = sender.Pair(ctx, senderID, srv.Addr(), sender.PairCallbacks{
+		OnChallenge: func(ctx context.Context, code string, peer protocol.DeviceInfo) (bool, error) {
+			// The sender approves; the receiver never answers.
+			return true, nil
+		},
+	}, logging.NewMemory(nil))
+	if err == nil || !strings.Contains(err.Error(), "pairing timed out") {
+		t.Fatalf("Pair error = %v, want pairing timed out", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("pairing timeout took %v, want about 250ms", elapsed)
+	}
+	if serverTrust.IsTrusted(senderID.Fingerprint()) {
+		t.Fatal("timed-out pairing wrote a trust entry")
+	}
+	waitFor(t, "pending cleared after timeout", time.Second, func() bool {
+		return len(srv.Status().Pending) == 0
+	})
+}
+
+// TestControlActivationFailureKeepsStatusHonest verifies that when the
+// injector cannot be activated (for example the Windows service helper is not
+// connected), the receiver does not report control as active and does not
+// inject events until a later Control{active:true} succeeds.
+func TestControlActivationFailureKeepsStatusHonest(t *testing.T) {
+	srv, serverTrust, rec, serverID, endpoint := newTestServer(t, false)
+	senderID, err := identity.Generate("No Agent Mac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serverTrust.Add(trust.Peer{Fingerprint: senderID.Fingerprint(), Name: "No Agent Mac", Role: protocol.RoleSender}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sess, err := sender.Dial(ctx, senderID, sender.Target{Endpoint: endpoint, Fingerprint: serverID.Fingerprint()}, logging.NewMemory(nil))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer sess.Close()
+
+	rec.setFailActivate(true)
+	if err := sess.SetActive(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyA), Text: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if st := srv.Status(); st.Session == nil || st.Session.ControlActive {
+		t.Fatalf("status after failed activation = %+v, want ControlActive=false", st.Session)
+	}
+	if _, _, _, calls := rec.snapshot(); calls != 0 {
+		t.Fatalf("injector received %d calls while activation failed", calls)
+	}
+
+	// Once the helper is available, a new Control{active:true} succeeds.
+	rec.setFailActivate(false)
+	if err := sess.SetActive(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyB), Text: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "injection after successful activation", 2*time.Second, func() bool {
+		events, _, _, calls := rec.snapshot()
+		st := srv.Status()
+		return calls >= 1 && len(events) >= 1 && st.Session != nil && st.Session.ControlActive
+	})
 }

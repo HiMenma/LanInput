@@ -24,6 +24,7 @@ type AgentHub struct {
 	token     string
 	sessionID uint32
 	conn      net.Conn
+	clipText  string
 }
 
 // NewAgentHub creates a hub with no agent connected.
@@ -54,6 +55,7 @@ func (h *AgentHub) Expect(token string, sessionID uint32) {
 	h.conn = nil
 	h.token = token
 	h.sessionID = sessionID
+	h.clipText = ""
 	h.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -104,11 +106,26 @@ func (h *AgentHub) HandleConn(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Time{})
 	h.logf("info", "session agent connected: session=%d pid=%d desktop=%q", init.SessionID, init.PID, init.Desktop)
 
-	buf := make([]byte, 16)
+	// The agent pushes local clipboard changes as FrameClipboard frames after
+	// AgentInit; anything else is ignored for forward compatibility.
 	for {
-		if _, err := conn.Read(buf); err != nil {
+		typ, payload, err := protocol.ReadFrame(conn)
+		if err != nil {
 			break
 		}
+		if typ != protocol.FrameClipboard {
+			continue
+		}
+		msg, err := protocol.DecodeClipboard(payload)
+		if err != nil {
+			h.logf("warn", "agent pipe: invalid clipboard frame: %v", err)
+			continue
+		}
+		h.mu.Lock()
+		if h.conn == conn {
+			h.clipText = msg.Text
+		}
+		h.mu.Unlock()
 	}
 	h.mu.Lock()
 	if h.conn == conn {
@@ -185,7 +202,37 @@ func (h *AgentHub) ReleaseAll() error {
 	return err
 }
 
-var _ receiver.Injector = (*AgentHub)(nil)
+// ReadText implements receiver.Clipboard by returning the latest clipboard
+// text pushed by the session agent. Without an agent there is no clipboard.
+func (h *AgentHub) ReadText() (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.conn == nil {
+		return "", nil
+	}
+	return h.clipText, nil
+}
+
+// WriteText implements receiver.Clipboard by forwarding the text to the
+// session agent, which writes it to the interactive clipboard.
+func (h *AgentHub) WriteText(text string) error {
+	payload, err := (protocol.Clipboard{Text: text}).Encode()
+	if err != nil {
+		return err
+	}
+	if err := h.send(protocol.FrameClipboard, payload); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	h.clipText = text
+	h.mu.Unlock()
+	return nil
+}
+
+var (
+	_ receiver.Injector  = (*AgentHub)(nil)
+	_ receiver.Clipboard = (*AgentHub)(nil)
+)
 
 // DecodeAgentInit parses the first agent frame. Used by tests and tooling.
 func DecodeAgentInit(typ protocol.FrameType, payload []byte) (AgentInit, error) {

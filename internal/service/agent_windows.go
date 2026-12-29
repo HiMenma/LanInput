@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 
+	"laninput/internal/clipboard"
 	"laninput/internal/logging"
 	"laninput/internal/protocol"
 	"laninput/internal/wininject"
@@ -88,6 +90,19 @@ func RunAgent(pipeName, token, logPath string, metaAsCtrl bool) error {
 		log.Warnf(format, args...)
 	}
 
+	// The agent owns the interactive clipboard: local changes are pushed to
+	// the service and remote text is written locally. Syncer suppresses echoes.
+	clipSyncer := clipboard.NewSyncer(clipboard.New(), func(text string) error {
+		payload, err := (protocol.Clipboard{Text: text}).Encode()
+		if err != nil {
+			return err
+		}
+		return protocol.WriteFrame(conn, protocol.FrameClipboard, payload)
+	}, warn)
+	clipCtx, clipCancel := context.WithCancel(context.Background())
+	defer clipCancel()
+	go clipSyncer.Run(clipCtx, clipboard.DefaultPollInterval)
+
 	for {
 		typ, payload, err := protocol.ReadFrame(conn)
 		if err != nil {
@@ -118,6 +133,15 @@ func RunAgent(pipeName, token, logPath string, metaAsCtrl bool) error {
 		case protocol.FrameIPCRelease:
 			if err := inj.ReleaseAll(); err != nil {
 				warn("agent: release failed: %v", err)
+			}
+		case protocol.FrameClipboard:
+			msg, err := protocol.DecodeClipboard(payload)
+			if err != nil {
+				warn("agent: invalid clipboard frame: %v", err)
+				continue
+			}
+			if err := clipSyncer.HandleRemote(msg.Text); err != nil {
+				warn("agent: apply clipboard: %v", err)
 			}
 		default:
 			// Unknown frames are ignored for forward compatibility.

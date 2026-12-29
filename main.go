@@ -70,15 +70,7 @@ func main() {
 			})
 		}
 
-		if err := mygo.GlobalShortcut.Register("Ctrl+Alt+Space", func() {
-			go func() {
-				if err := ctrl.ToggleControl(); err != nil {
-					ctrl.log.Infof("hotkey Ctrl+Alt+Space: %v", err)
-				}
-			}()
-		}); err != nil {
-			ctrl.log.Warnf("register global shortcut Ctrl+Alt+Space: %v", err)
-		}
+		ctrl.startGlobalShortcuts()
 	})
 
 	if err := mygo.App.Run(); err != nil {

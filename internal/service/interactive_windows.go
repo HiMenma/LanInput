@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"laninput/internal/clipboard"
 	"laninput/internal/discovery"
 	"laninput/internal/identity"
 	"laninput/internal/logging"
@@ -92,6 +93,7 @@ func RunInteractive(opts InteractiveOptions) error {
 		AllowPairing:     opts.AllowPairing,
 		HeartbeatMS:      cfg.HeartbeatMS,
 		HeartbeatTimeout: 12 * time.Second,
+		Clipboard:        clipboard.New(),
 	}, log)
 	if err := srv.Start(ctx); err != nil {
 		return fmt.Errorf("receiver: %w", err)
@@ -126,6 +128,8 @@ func RunInteractive(opts InteractiveOptions) error {
 	fmt.Printf("  log file:    %s\n", logPath)
 	fmt.Println("  NOTE: interactive mode cannot inject on the logon screen or UAC secure desktops.")
 	fmt.Println("        For pre-logon control install the service (lan-input-service install).")
+	fmt.Printf("  NOTE: interactive data dir differs from the service (%s); after switching\n", DefaultDataDir())
+	fmt.Println("        between modes, remove the device on macOS and pair again.")
 	if !opts.AllowPairing {
 		fmt.Println("  pairing is disabled (-allow-pairing=false); trusted peers can still connect.")
 	}

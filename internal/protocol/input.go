@@ -26,10 +26,31 @@ const (
 	KindMouseDown EventKind = 4
 	KindMouseUp   EventKind = 5
 	KindScroll    EventKind = 6
+	KindZoom      EventKind = 7
 )
 
 // IsValid reports whether k is a known event kind.
-func (k EventKind) IsValid() bool { return k >= KindKeyDown && k <= KindScroll }
+func (k EventKind) IsValid() bool { return k >= KindKeyDown && k <= KindZoom }
+
+// MaxZoomDelta bounds the magnification delta carried by one KindZoom event.
+// macOS reports trackpad pinch as an incremental scale change (0.1 = 10%);
+// one event is normally far smaller, so ±0.5 keeps a single event from
+// producing an unbounded zoom burst while leaving headroom for fast pinches.
+const MaxZoomDelta = 0.5
+
+// ClampZoomDelta bounds a zoom delta to ±MaxZoomDelta and maps NaN to zero.
+func ClampZoomDelta(delta float32) float32 {
+	if math.IsNaN(float64(delta)) {
+		return 0
+	}
+	if delta > MaxZoomDelta {
+		return MaxZoomDelta
+	}
+	if delta < -MaxZoomDelta {
+		return -MaxZoomDelta
+	}
+	return delta
+}
 
 // EventFlags carries event-specific metadata.
 type EventFlags uint16
@@ -202,14 +223,14 @@ const (
 // IsModifier reports whether k is a modifier key.
 func (k Key) IsModifier() bool { return k >= KeyLeftShift && k <= KeyFn }
 
-// InputEvent is one keyboard, mouse or scroll sample.
+// InputEvent is one keyboard, mouse, scroll or zoom sample.
 type InputEvent struct {
 	Kind        EventKind
 	Flags       EventFlags
 	Code        uint16 // Key for keyboard events, button ID for mouse button events
 	Mods        Mods
 	X           float32 // mouse dx, or horizontal scroll in detents
-	Y           float32 // mouse dy, or vertical scroll in detents (positive = up)
+	Y           float32 // mouse dy, vertical scroll in detents (positive = up), or zoom delta for KindZoom (positive = zoom in)
 	Seq         uint64
 	TimestampUs int64
 	Text        string
@@ -236,7 +257,7 @@ func (e InputEvent) Validate() error {
 				return errors.New("protocol: key event text must be printable")
 			}
 		}
-	case KindMouseMove, KindMouseDown, KindMouseUp, KindScroll:
+	case KindMouseMove, KindMouseDown, KindMouseUp, KindScroll, KindZoom:
 		if e.Text != "" {
 			return errors.New("protocol: non-key event must not carry text")
 		}
@@ -244,11 +265,11 @@ func (e InputEvent) Validate() error {
 	return nil
 }
 
-// isPrintable rejects obvious control characters (newline, tab, DEL, C0) while
-// still permitting any printable Unicode scalar value.
+// isPrintable rejects control characters (C0, DEL, C1) and macOS function-key
+// private-use sentinels while still permitting printable Unicode scalar values.
 func isPrintable(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || (r >= 0xf700 && r <= 0xf8ff) {
 			return false
 		}
 	}
