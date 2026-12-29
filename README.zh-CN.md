@@ -124,10 +124,12 @@ CGO_ENABLED=1 mygo dev
 
 | 文件 | 内容 |
 |---|---|
-| `identity.json` | Ed25519 长期身份密钥与设备名 |
+| `identity.json` | 身份公开元数据（设备 ID、名称、密钥存储方式）；Ed25519 私钥保存在 macOS 钥匙串 / Windows DPAPI |
 | `peers.json` | 已信任接收端（公钥指纹、设备 ID、名称、端点、配对时间） |
 | `manual.json` | 手动添加的接收端地址 |
 | `sender.log` | 滚动日志（同时显示在界面「活动记录」中） |
+
+Ed25519 身份私钥种子保存在 macOS 登录钥匙串（service `app.laninput.identity`），`identity.json` 只保存公开元数据。旧版含明文 `privateKey` 的 `identity.json` 会在首次加载时自动迁移，设备 ID 与指纹保持不变。Windows 端用 DPAPI 将种子加密后写入 `identity.json` 的 `protectedKey`。系统安全存储不可用时回退为 0600 明文文件格式。
 
 ### macOS 权限授权
 
@@ -254,7 +256,7 @@ cd "C:\Program Files\LanInput"
 ```
 
 - 服务数据目录：`C:\ProgramData\LanInput\`
-  - `identity.json`（Ed25519 身份，0600 ACL 语义由目录权限保护）
+  - `identity.json`（身份公开元数据；Ed25519 私钥以 DPAPI 加密存于 `protectedKey`，不可用时回退为 0600 明文格式）
   - `peers.json`（已信任的发送端指纹）
   - `config.json`（可选配置，见下）
   - `service.log`、`agent.log`（服务与助手日志）
@@ -377,7 +379,6 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
 - 移动端控制端（复用 `internal/sender` 协议、配对和信任模型，提供触屏指针与软键盘文本）
 - 免管理员配对体验（桌面托盘伴侣进程通过受 ACL 保护的本地接口查看并批准待配对请求）
 - 驱动级安全桌面支持（评估 Interception 的商业授权或自研签名 HID/过滤驱动，封装在 `wininject` 接口后）
-- Keychain / Windows DPAPI 或 CNG 保管身份私钥，替代当前 0600 文件权限方案
 
 ## 许可证
 

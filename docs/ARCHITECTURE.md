@@ -135,10 +135,10 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 
 ### 4.1 设备身份与指纹
 
-- 首次启动生成 32 字节 Ed25519 种子，存于应用数据目录的 `identity.json`（0600）；公钥 SHA-256 十六进制即设备指纹（64 个十六进制字符）。
+- 首次启动生成 32 字节 Ed25519 种子，私钥不落盘为明文：macOS 存入登录钥匙串（Keychain 通用密码项，service `app.laninput.identity`，account 由 `identity.json` 绝对路径的 SHA-256 派生）；Windows 用 DPAPI（当前用户范围，附加固定 entropy）加密后写入 `identity.json` 的 `protectedKey`。`identity.json`（0600）只保留公开元数据（设备 ID、名称、创建时间、`keyStore`）。公钥 SHA-256 十六进制即设备指纹（64 个十六进制字符）。
 - 设备 ID = 公钥 SHA-256 的前 16 个十六进制字符；启动时用同一密钥在内存生成自签 X.509 证书（CN=设备 ID，KeyUsage 数字签名，EKU ServerAuth + ClientAuth，有效期 10 年）。
 - 证书固定的是 **Ed25519 公钥指纹**，不是证书字节，因此重新生成的自签证书不会破坏已配对关系。
-- 限制：MVP 将私钥存放在权限受限的文件中（macOS 0600，Windows 为 ProgramData 下服务管理目录）；生产版可改为 macOS Keychain / Windows DPAPI 或 CNG。
+- 迁移与回退：旧版 `identity.json` 中的明文 `privateKey` 在首次加载时自动迁入 Keychain / DPAPI 并从文件中擦除，种子不变，因此设备 ID、指纹与 `internal/trust` 信任列表均不受影响。系统安全存储不可用时（例如钥匙串锁定、`CGO_ENABLED=0` 的 macOS 构建、其他平台）回退到 0600 明文文件格式，保证设备仍可使用；`LANINPUT_IDENTITY_KEY_STORE=file` 可强制走文件回退，`go test` 二进制默认使用文件回退以免触碰开发者真实的钥匙串 / DPAPI 数据。开发版 `.app` 为 ad-hoc 签名，重建后首次读取钥匙串时 macOS 可能弹出授权提示。
 
 ### 4.2 传输安全
 
