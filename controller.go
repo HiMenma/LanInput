@@ -1277,11 +1277,13 @@ func (c *Controller) stopControlLocked(deactivate bool) error {
 	deviceName := c.conn.DeviceName
 	c.mu.Unlock()
 
-	if tap != nil {
-		tap.Stop()
-	}
+	// Cancel the pump before stopping the tap so no queued events are sent to
+	// the receiver while tap.Stop blocks waiting for the tap runloop to exit.
 	if pumpCancel != nil {
 		pumpCancel()
+	}
+	if tap != nil {
+		tap.Stop()
 	}
 	if ch != nil {
 		for draining := true; draining; {
@@ -1355,13 +1357,16 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 								stopOnError("edge switch activate remote control: %v", err)
 								return
 							}
-							suppress.Store(true)
-							tap.SetPassThrough(false)
-							tap.LockCursor()
+							// Position the remote cursor at the entry point before
+							// suppressing local input so queued clicks/keys do not
+							// land at the remote cursor's stale position.
 							if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindMouseMoveAbs, X: float32(res.RemoteX), Y: float32(res.RemoteY)}); err != nil {
 								stopOnError("send absolute pointer entry: %v", err)
 								return
 							}
+							suppress.Store(true)
+							tap.SetPassThrough(false)
+							tap.LockCursor()
 							c.eventsSent.Add(1)
 							c.log.Infof("edge switch local -> remote (x=%.3f y=%.3f)", res.RemoteX, res.RemoteY)
 						}
@@ -1373,13 +1378,16 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 				if ev.Kind == protocol.KindMouseMove {
 					res := ms.MoveRemote(float64(ev.X), float64(ev.Y))
 					if res.Transition != nil {
+						// Release local pass-through before unlocking/warping the
+						// cursor so events delivered during the switch are handled
+						// locally rather than suppressed and then dropped by pump.
+						suppress.Store(false)
+						tap.SetPassThrough(true)
 						if err := sess.SetActive(false); err != nil {
 							c.log.Warnf("edge switch release remote input: %v", err)
 						}
 						tap.UnlockCursor()
 						capture.WarpCursor(res.Transition.LocalX, res.Transition.LocalY)
-						suppress.Store(false)
-						tap.SetPassThrough(true)
 						c.log.Infof("edge switch remote -> local (x=%.0f y=%.0f)", res.Transition.LocalX, res.Transition.LocalY)
 						continue
 					}

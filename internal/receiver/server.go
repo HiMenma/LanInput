@@ -773,8 +773,17 @@ func (s *Server) handleSession(conn *tls.Conn, peerFP string, payload []byte) {
 				ses.peerTopology = topo.Clone()
 				ses.info.PeerDisplays = len(topo.Displays)
 			}
+			isActive := s.active == ses
 			s.mu.Unlock()
 			s.log.Infof("session %s: peer reported %d display(s)", sessionID, len(topo.Displays))
+			// Forward updated layouts (monitor hotplug, agent desktop change) to
+			// the sender so sess.Topology() reflects the current layout.
+			if isActive {
+				if err := writeSessionJSON(ses, protocol.FrameDisplayTopology, topo); err != nil {
+					s.log.Warnf("session %s: forward peer topology: %v", sessionID, err)
+					return
+				}
+			}
 		case protocol.FrameClipboard:
 			if clipSyncer == nil {
 				continue
