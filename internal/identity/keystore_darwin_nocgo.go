@@ -2,6 +2,7 @@
 
 package identity
 
-// platformProtector reports that Keychain support requires cgo on macOS;
-// without it the identity falls back to the 0600 file format.
+// platformProtector reports that Keychain support requires cgo on macOS.
+// Without it, Save refuses to write plaintext unless the file backend was
+// explicitly selected via LANINPUT_IDENTITY_KEY_STORE=file.
 func platformProtector() seedProtector { return nil }

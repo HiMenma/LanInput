@@ -19,12 +19,13 @@ const (
 
 // keyStoreEnv overrides the private-key storage backend:
 //
-//	"file"                   always keep the seed in identity.json (0600)
+//	"file" / "none" / "off"     explicitly opt into the 0600 plaintext file backend
 //	"os" / "keychain" / "dpapi"  force the platform secure store, even in tests
 //
-// When unset the platform store is used, except inside `go test` binaries where
-// the file backend keeps tests hermetic and away from the user's real Keychain
-// or DPAPI data.
+// When unset the platform store is used (and its failure is returned as an
+// error, never silently downgraded to plaintext). Only inside `go test` binaries
+// does an unset value fall back to the file backend to keep tests hermetic and
+// away from the user's real Keychain or DPAPI data.
 const keyStoreEnv = "LANINPUT_IDENTITY_KEY_STORE"
 
 // seedProtector stores or protects the 32-byte Ed25519 seed.
@@ -54,6 +55,20 @@ func activeProtector() seedProtector {
 		return nil
 	}
 	return platformProtectorFactory()
+}
+
+// fileBackendAllowed reports whether plaintext on-disk storage was explicitly
+// requested (or is the implicit test-binary backend). On a real darwin/windows
+// run with OS storage enabled, a nil protector or a failed Seal must return an
+// error rather than silently writing the private key in plaintext.
+func fileBackendAllowed() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(keyStoreEnv))) {
+	case "file", "none", "off":
+		return true
+	case "os", "system", "keychain", "dpapi":
+		return false
+	}
+	return isTestBinary()
 }
 
 // isTestBinary reports whether this process is a `go test` binary. Tests use

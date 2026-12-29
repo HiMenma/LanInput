@@ -315,38 +315,93 @@ func TestSaveLoadWithBlobStore(t *testing.T) {
 	}
 }
 
-func TestFallbackToPlaintextFileWhenSealFails(t *testing.T) {
-	fp := &fakeExternalProtector{failSet: true}
-	useProtector(t, fp)
-
+func TestSaveReturnsErrorWhenSealFails(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "identity.json")
-	id, err := Generate("Fallback")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := id.Save(path); err != nil {
-		t.Fatal(err)
-	}
-	st := readStored(t, path)
-	if st.PrivateKey != base64.StdEncoding.EncodeToString(id.PrivateKey.Seed()) {
-		t.Fatal("fallback did not persist the plaintext seed")
-	}
-	if st.KeyStore != keyStoreFile {
-		t.Fatalf("keyStore = %q, want %q", st.KeyStore, keyStoreFile)
-	}
-	checkFileMode(t, path)
+	seedB64 := func(id *Identity) string { return base64.StdEncoding.EncodeToString(id.PrivateKey.Seed()) }
 
-	loaded, err := Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if loaded.Fingerprint() != id.Fingerprint() || !bytes.Equal(loaded.PrivateKey, id.PrivateKey) {
-		t.Fatal("fallback load failed")
-	}
+	t.Run("keychain seal fails on new file", func(t *testing.T) {
+		fp := &fakeExternalProtector{failSet: true}
+		useProtector(t, fp)
+		path := filepath.Join(t.TempDir(), "identity.json")
+		id, err := Generate("Keychain Down")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = id.Save(path)
+		if err == nil {
+			t.Fatal("Save should fail when keychain Seal fails")
+		}
+		if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("identity.json should not be created on Seal failure, stat err = %v", statErr)
+		}
+	})
+
+	t.Run("dpapi seal fails on new file", func(t *testing.T) {
+		bp := &fakeBlobProtector{fail: true}
+		useProtector(t, bp)
+		path := filepath.Join(dir, "dpapi-new.json")
+		id, err := Generate("DPAPI Down")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := id.Save(path); err == nil {
+			t.Fatal("Save should fail when DPAPI Seal fails")
+		}
+		if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("identity.json should not be created on DPAPI failure, stat err = %v", statErr)
+		}
+	})
+
+	t.Run("OS store backend unavailable (nil protector)", func(t *testing.T) {
+		// Simulates a darwin CGO_ENABLED=0 build (platformProtector()==nil).
+		old := platformProtectorFactory
+		platformProtectorFactory = func() seedProtector { return nil }
+		t.Cleanup(func() { platformProtectorFactory = old })
+		t.Setenv(keyStoreEnv, "os")
+		path := filepath.Join(t.TempDir(), "identity.json")
+		id, err := Generate("No Store")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := id.Save(path); err == nil {
+			t.Fatal("Save must refuse plaintext when OS protector is unavailable without explicit file opt-in")
+		}
+		if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("identity.json must not be written when OS store is unavailable, stat err = %v", statErr)
+		}
+	})
+
+	t.Run("existing file not overwritten with plaintext", func(t *testing.T) {
+		fp := &fakeExternalProtector{}
+		useProtector(t, fp)
+		path := filepath.Join(t.TempDir(), "identity.json")
+		id, err := Generate("Existing")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := id.Save(path); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fp.failSet = true
+		id.Name = "Changed"
+		if err := id.Save(path); err == nil {
+			t.Fatal("Save should fail when keychain becomes unavailable")
+		}
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) || bytes.Contains(after, []byte(seedB64(id))) {
+			t.Fatalf("failed Save must leave existing metadata untouched without plaintext: %s", after)
+		}
+	})
 }
 
-func TestLoadFallsBackToPlaintextWhenSecureStoreUnavailable(t *testing.T) {
+func TestLoadLegacyMigrationFailsWhenSealFails(t *testing.T) {
 	fp := &fakeExternalProtector{failSet: true, failGet: errors.New("keychain locked")}
 	useProtector(t, fp)
 
@@ -356,17 +411,31 @@ func TestLoadFallsBackToPlaintextWhenSecureStoreUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeLegacyIdentity(t, path, id)
+	orig := writeLegacyIdentity(t, path, id)
 
 	loaded, err := Load(path)
+	if err == nil || loaded != nil {
+		t.Fatalf("Load should return error instead of using plaintext while OS store is locked, got id=%v err=%v", loaded, err)
+	}
+	// The legacy file must be left intact on disk so migration can retry after
+	// the Keychain is unlocked (never regenerated with a new identity).
+	st := readStored(t, path)
+	if st.PrivateKey != orig.PrivateKey || st.DeviceID != id.DeviceID {
+		t.Fatalf("legacy file modified after failed migration: %+v", st)
+	}
+
+	// Once the Keychain is unlocked, the same identity migrates cleanly.
+	fp.failSet = false
+	fp.failGet = nil
+	loaded, err = Load(path)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Load after unlock failed: %v", err)
 	}
-	if loaded.Fingerprint() != id.Fingerprint() {
-		t.Fatal("fallback load changed identity")
+	if loaded.Fingerprint() != id.Fingerprint() || loaded.DeviceID != id.DeviceID {
+		t.Fatal("migration after unlock changed identity")
 	}
-	if st := readStored(t, path); st.PrivateKey == "" {
-		t.Fatal("plaintext key should remain when secure store is unavailable")
+	if st := readStored(t, path); st.PrivateKey != "" || st.KeyStore != keyStoreKeychain {
+		t.Fatalf("plaintext not scrubbed after successful retry: %+v", st)
 	}
 }
 

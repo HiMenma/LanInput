@@ -131,7 +131,7 @@ CGO_ENABLED=1 mygo dev
 | `manual.json` | 手动添加的接收端地址 |
 | `sender.log` | 滚动日志（同时显示在界面「活动记录」中） |
 
-Ed25519 身份私钥种子保存在 macOS 登录钥匙串（service `app.laninput.identity`），`identity.json` 只保存公开元数据。旧版含明文 `privateKey` 的 `identity.json` 会在首次加载时自动迁移，设备 ID 与指纹保持不变。Windows 端用 DPAPI 将种子加密后写入 `identity.json` 的 `protectedKey`。系统安全存储不可用时回退为 0600 明文文件格式。
+Ed25519 身份私钥种子保存在 macOS 登录钥匙串（service `app.laninput.identity`），`identity.json` 只保存公开元数据。旧版含明文 `privateKey` 的 `identity.json` 会在首次加载时自动迁移，设备 ID 与指纹保持不变。Windows 端用 DPAPI 将种子加密后写入 `identity.json` 的 `protectedKey`。系统安全存储不可用或加密入库失败（例如钥匙串锁定）时，加载/保存直接报错返回，绝不回退写入明文私钥；只有显式设置 `LANINPUT_IDENTITY_KEY_STORE=file` 才使用 0600 明文文件格式。
 
 ### macOS 权限授权
 
@@ -275,7 +275,7 @@ cd "C:\Program Files\LanInput"
 ```
 
 - 服务数据目录：`C:\ProgramData\LanInput\`
-  - `identity.json`（身份公开元数据；Ed25519 私钥以 DPAPI 加密存于 `protectedKey`，不可用时回退为 0600 明文格式）
+  - `identity.json`（身份公开元数据；Ed25519 私钥以 DPAPI 加密存于 `protectedKey`，DPAPI 不可用时报错返回而非回退明文格式）
   - `peers.json`（已信任的发送端指纹）
   - `config.json`（可选配置，见下）
   - `service.log`、`agent.log`（服务与助手日志）

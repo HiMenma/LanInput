@@ -131,7 +131,7 @@ Default: `~/Library/Application Support/LanInput` (i.e. `os.UserConfigDir()/LanI
 | `manual.json` | Manually added receiver addresses |
 | `sender.log` | Rotating log (also shown in the UI "Activity Log") |
 
-The Ed25519 private key seed is kept in the macOS login Keychain (service `app.laninput.identity`); `identity.json` holds only public metadata. An older `identity.json` containing a plaintext `privateKey` is migrated on first load without changing the device ID or fingerprint. On Windows the seed is sealed with DPAPI inside `identity.json` (`protectedKey`). If OS secure storage is unavailable, the identity falls back to the 0600 plaintext file format.
+The Ed25519 private key seed is kept in the macOS login Keychain (service `app.laninput.identity`); `identity.json` holds only public metadata. An older `identity.json` containing a plaintext `privateKey` is migrated on first load without changing the device ID or fingerprint. On Windows the seed is sealed with DPAPI inside `identity.json` (`protectedKey`). If OS secure storage is unavailable or sealing fails (e.g. a locked Keychain), loading or saving returns an error and never falls back to writing a plaintext private key; only an explicit `LANINPUT_IDENTITY_KEY_STORE=file` opts into the 0600 plaintext file format.
 
 ### macOS Permissions
 
@@ -275,7 +275,7 @@ The tray icon tooltip and context menu show the receiver connection state (disco
 ```
 
 - Service data directory: `C:\ProgramData\LanInput\`
-  - `identity.json` (device identity metadata; the Ed25519 private key is DPAPI-protected in `protectedKey`, with the 0600 plaintext format as fallback)
+  - `identity.json` (device identity metadata; the Ed25519 private key is DPAPI-protected in `protectedKey`; DPAPI failure causes an error rather than a plaintext fallback)
   - `peers.json` (fingerprints of trusted senders)
   - `config.json` (optional configuration, see below)
   - `service.log`, `agent.log` (service and helper logs)
