@@ -39,6 +39,7 @@ type Config struct {
 	AllowPairing       bool          // accept new pairing requests
 	Paused             bool          // start with input injection paused
 	PairTimeout        time.Duration // default 120s
+	HeartbeatMS        int           // session heartbeat interval sent to sender, default 2000ms
 	HeartbeatTimeout   time.Duration // default 12s
 	MaxPendingPairings int           // default 8
 }
@@ -134,6 +135,9 @@ func New(id *identity.Identity, tr *trust.Store, inj Injector, cfg Config, log *
 	}
 	if cfg.PairTimeout <= 0 {
 		cfg.PairTimeout = 120 * time.Second
+	}
+	if cfg.HeartbeatMS <= 0 {
+		cfg.HeartbeatMS = 2000
 	}
 	if cfg.HeartbeatTimeout <= 0 {
 		cfg.HeartbeatTimeout = 12 * time.Second
@@ -602,7 +606,7 @@ func (s *Server) handleSession(conn *tls.Conn, peerFP string, payload []byte) {
 		SessionID:   sessionID,
 		ServerNonce: serverNonce,
 		Device:      s.id.DeviceInfo(protocol.RoleReceiver),
-		HeartbeatMS: 2000,
+		HeartbeatMS: s.cfg.HeartbeatMS,
 	}
 	if err := writeJSON(conn, protocol.FrameSessionAccept, accept); err != nil {
 		return

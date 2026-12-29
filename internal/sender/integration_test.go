@@ -376,3 +376,48 @@ func TestPairingRejections(t *testing.T) {
 	}
 	cancel3()
 }
+
+// TestSessionHeartbeatUsesConfiguredInterval verifies that receiver.Config's
+// HeartbeatMS reaches the sender through SessionAccept and paces the heartbeat.
+func TestSessionHeartbeatUsesConfiguredInterval(t *testing.T) {
+	dir := t.TempDir()
+	serverID, err := identity.LoadOrCreate(filepath.Join(dir, "receiver-identity.json"), "Test Windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTrust, err := trust.Load(filepath.Join(dir, "receiver-peers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := receiver.New(serverID, serverTrust, nil, receiver.Config{
+		Host:        "127.0.0.1",
+		Port:        -1,
+		HeartbeatMS: 500,
+	}, logging.NewMemory(nil))
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	senderID, err := identity.Generate("Fast Heartbeat Mac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serverTrust.Add(trust.Peer{Fingerprint: senderID.Fingerprint(), Name: "Fast Heartbeat Mac"}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	sess, err := sender.Dial(ctx, senderID, sender.Target{Endpoint: srv.Addr(), Fingerprint: serverID.Fingerprint()}, logging.NewMemory(nil))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer sess.Close()
+
+	waitFor(t, "heartbeat latency sample", 1500*time.Millisecond, func() bool { return sess.Latency() > 0 })
+	if elapsed := time.Since(start); elapsed < 400*time.Millisecond {
+		t.Fatalf("heartbeat arrived after %v, faster than the configured 500ms interval", elapsed)
+	}
+}

@@ -50,6 +50,10 @@ func RunInteractive(opts InteractiveOptions) error {
 	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
+	cfg, err := LoadConfig(opts.DataDir)
+	if err != nil {
+		return err
+	}
 	logPath := opts.LogPath
 	if logPath == "" {
 		logPath = filepath.Join(opts.DataDir, "interactive.log")
@@ -86,6 +90,7 @@ func RunInteractive(opts InteractiveOptions) error {
 		Host:             opts.Host,
 		Port:             opts.Port,
 		AllowPairing:     opts.AllowPairing,
+		HeartbeatMS:      cfg.HeartbeatMS,
 		HeartbeatTimeout: 12 * time.Second,
 	}, log)
 	if err := srv.Start(ctx); err != nil {
