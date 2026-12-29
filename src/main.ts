@@ -5,6 +5,15 @@ import {
   type DeviceView,
   type PermissionsStatus,
 } from "./mygo";
+import {
+  applyDocumentI18n,
+  localizeBackend,
+  localizeDeviceName,
+  t,
+  tCount,
+  toggleLang,
+  type MessageKey,
+} from "./i18n";
 
 function byId<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -19,6 +28,10 @@ const dom = {
   deviceId: byId<HTMLElement>("device-id"),
   fpShort: byId<HTMLElement>("fp-short"),
   fpChip: byId<HTMLButtonElement>("fp-chip"),
+  themeToggle: byId<HTMLButtonElement>("theme-toggle"),
+  themeLabel: byId<HTMLElement>("theme-toggle-label"),
+  langToggle: byId<HTMLButtonElement>("lang-toggle"),
+  langLabel: byId<HTMLElement>("lang-toggle-label"),
   chipAccessibility: byId<HTMLElement>("chip-accessibility"),
   chipListen: byId<HTMLElement>("chip-listen"),
   permGate: byId<HTMLElement>("perm-gate"),
@@ -78,14 +91,35 @@ type ReadoutState =
 
 const CONN_PRESENTATION: Record<
   ReadoutState,
-  { stamp: string; tag: string; lamp: string }
+  { stampKey: MessageKey; tag: string; lamp: string }
 > = {
-  disconnected: { stamp: "未连接", tag: "STANDBY", lamp: "OFF" },
-  connecting: { stamp: "正在连接", tag: "CONNECTING", lamp: "SYNC" },
-  connected: { stamp: "已连接", tag: "LINKED", lamp: "LINK" },
-  controlling: { stamp: "正在控制", tag: "CAPTURING", lamp: "LIVE" },
-  reconnecting: { stamp: "重新连接中", tag: "RETRY", lamp: "RETRY" },
-  error: { stamp: "连接失败", tag: "FAULT", lamp: "ERR" },
+  disconnected: {
+    stampKey: "conn.stamp.disconnected",
+    tag: "STANDBY",
+    lamp: "OFF",
+  },
+  connecting: { stampKey: "conn.stamp.connecting", tag: "CONNECTING", lamp: "SYNC" },
+  connected: { stampKey: "conn.stamp.connected", tag: "LINKED", lamp: "LINK" },
+  controlling: {
+    stampKey: "conn.stamp.controlling",
+    tag: "CAPTURING",
+    lamp: "LIVE",
+  },
+  reconnecting: {
+    stampKey: "conn.stamp.reconnecting",
+    tag: "RETRY",
+    lamp: "RETRY",
+  },
+  error: { stampKey: "conn.stamp.error", tag: "FAULT", lamp: "ERR" },
+};
+
+const CONN_STATE_LABEL_KEY: Record<ReadoutState, MessageKey> = {
+  disconnected: "conn.label.disconnected",
+  connecting: "conn.label.connecting",
+  connected: "conn.label.connected",
+  controlling: "conn.label.controlling",
+  reconnecting: "conn.label.reconnecting",
+  error: "conn.label.error",
 };
 
 const PAIR_STEP_LABEL: Record<string, string> = {
@@ -93,6 +127,82 @@ const PAIR_STEP_LABEL: Record<string, string> = {
   awaiting: "VERIFY",
   submitting: "WAITING",
 };
+
+type Theme = "light" | "dark";
+
+const THEME_STORAGE_KEY = "laninput.theme";
+const systemDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+function readStoredTheme(): Theme | null {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return raw === "light" || raw === "dark" ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+let storedTheme: Theme | null = readStoredTheme();
+
+function systemTheme(): Theme {
+  return systemDarkQuery.matches ? "dark" : "light";
+}
+
+function currentTheme(): Theme {
+  return storedTheme ?? systemTheme();
+}
+
+function applyTheme(theme: Theme): void {
+  document.documentElement.dataset.theme = theme;
+  const nextKey = theme === "dark" ? "theme.switchToLight" : "theme.switchToDark";
+  dom.themeLabel.textContent = t(
+    theme === "dark" ? "theme.label.dark" : "theme.label.light",
+  );
+  dom.themeToggle.title = t(nextKey);
+  dom.themeToggle.setAttribute("aria-label", t(nextKey));
+}
+
+function toggleTheme(): void {
+  const next: Theme = currentTheme() === "dark" ? "light" : "dark";
+  storedTheme = next;
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, next);
+  } catch {
+    // Storage may be unavailable; keep the choice for this session.
+  }
+  applyTheme(next);
+}
+
+function initTheme(): void {
+  applyTheme(currentTheme());
+  systemDarkQuery.addEventListener("change", () => {
+    if (!storedTheme) {
+      applyTheme(systemTheme());
+    }
+  });
+}
+
+function applyLanguage(): void {
+  applyDocumentI18n();
+  applyTheme(currentTheme());
+  dom.langLabel.textContent = t("lang.toggleLabel");
+  dom.langToggle.title = t("lang.toggleTitle");
+  dom.langToggle.setAttribute("aria-label", t("lang.toggleTitle"));
+  // Drop cached render signatures so every dynamic string is rebuilt.
+  lastDeviceSig = "";
+  lastLogsKey = "";
+  lastStampKey = "";
+  lastCodeKey = "__init__";
+  if (toastTimer !== undefined) {
+    window.clearTimeout(toastTimer);
+    toastTimer = undefined;
+  }
+  dom.toast.hidden = true;
+  dom.toast.textContent = "";
+  if (state) {
+    render();
+  }
+}
 
 let state: AppState | null = null;
 let selectedKey: string | null = null;
@@ -124,7 +234,7 @@ function makeEl<K extends keyof HTMLElementTagNameMap>(
 function errorText(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   const cleaned = raw.replace(/^Error:\s*/, "").trim();
-  return cleaned || "操作失败";
+  return localizeBackend(cleaned) || t("error.generic");
 }
 
 async function run(action: () => Promise<unknown>): Promise<boolean> {
@@ -233,20 +343,7 @@ function effectiveDevice(s: AppState): DeviceView | null {
 }
 
 function connStateLabel(raw: string): string {
-  switch (raw) {
-    case "controlling":
-      return "控制中";
-    case "connected":
-      return "已连接";
-    case "connecting":
-      return "连接中";
-    case "reconnecting":
-      return "重连中";
-    case "error":
-      return "连接失败";
-    default:
-      return "未连接";
-  }
+  return t(CONN_STATE_LABEL_KEY[normalizeConnState(raw)]);
 }
 
 function render(): void {
@@ -273,17 +370,24 @@ function setPermissionChip(
 ): void {
   chip.classList.toggle("granted", granted);
   chip.classList.toggle("missing", !granted);
-  chip.title = `${label}：${granted ? "已授权" : "未授权"}`;
+  chip.title = t("perm.chipTitle", {
+    label,
+    status: t(granted ? "perm.granted" : "perm.ungranted"),
+  });
 }
 
 function renderHeader(s: AppState): void {
   dom.deviceName.textContent = s.deviceName;
   dom.deviceId.textContent = s.deviceId;
   dom.fpShort.textContent = shortFp(s.fingerprint);
-  dom.fpChip.title = `复制完整设备指纹\n${formatFp(s.fingerprint)}`;
+  dom.fpChip.title = t("header.fpCopyTitle", { fp: formatFp(s.fingerprint) });
   dom.fullFp.textContent = formatFp(s.fingerprint);
-  setPermissionChip(dom.chipAccessibility, s.permissions.accessibility, "辅助功能");
-  setPermissionChip(dom.chipListen, s.permissions.listenEvents, "输入监控");
+  setPermissionChip(
+    dom.chipAccessibility,
+    s.permissions.accessibility,
+    t("perm.accessibility"),
+  );
+  setPermissionChip(dom.chipListen, s.permissions.listenEvents, t("perm.listen"));
 }
 
 function updatePermissionStep(
@@ -295,9 +399,9 @@ function updatePermissionStep(
   const value = granted ? "granted" : "missing";
   step.dataset.state = value;
   stateEl.dataset.state = value;
-  stateEl.textContent = granted ? "已授权" : "未授权";
+  stateEl.textContent = t(granted ? "perm.granted" : "perm.ungranted");
   button.disabled = granted;
-  button.textContent = granted ? "已授权" : "去授权";
+  button.textContent = t(granted ? "perm.granted" : "perm.grant");
 }
 
 function renderPermissions(s: AppState): void {
@@ -317,7 +421,7 @@ function renderPermissions(s: AppState): void {
   );
   dom.permError.hidden = !p.captureError;
   dom.permError.textContent = p.captureError
-    ? `捕获启动失败：${p.captureError}`
+    ? t("perm.captureFailed", { error: localizeBackend(p.captureError) })
     : "";
 }
 
@@ -338,16 +442,16 @@ function renderDevices(s: AppState, eff: DeviceView | null): void {
     return;
   }
   lastDeviceSig = sig;
-  dom.deviceCount.textContent = `${s.devices.length} 台`;
+  dom.deviceCount.textContent = tCount(
+    "devices.count.one",
+    "devices.count.other",
+    s.devices.length,
+  );
   dom.deviceList.replaceChildren();
   if (s.devices.length === 0) {
     const empty = makeEl("div", "empty-state");
-    empty.append(makeEl("div", "empty-title", "尚未发现接收端"));
-    empty.append(
-      document.createTextNode(
-        "确认 Windows 端正在运行并与本机处于同一网段，稍候数秒；也可以在上方手动输入 IP 或 host:port。",
-      ),
-    );
+    empty.append(makeEl("div", "empty-title", t("empty.title")));
+    empty.append(document.createTextNode(t("empty.desc")));
     dom.deviceList.append(empty);
     return;
   }
@@ -426,15 +530,25 @@ function buildDeviceRow(
 
   const main = makeEl("div", "device-main");
   const title = makeEl("div", "device-title");
-  title.append(makeEl("span", "device-name", d.name || "未命名设备"));
+  title.append(
+    makeEl(
+      "span",
+      "device-name",
+      localizeDeviceName(d.name) || t("device.unnamed"),
+    ),
+  );
   if (d.trusted) {
-    title.append(makeEl("span", "tag tag-trusted", "已信任"));
+    title.append(makeEl("span", "tag tag-trusted", t("device.tagTrusted")));
   } else {
     title.append(
       makeEl(
         "span",
         "tag tag-muted",
-        d.source === "manual" ? "待配对 · 手动" : "待配对 · 局域网",
+        t(
+          d.source === "manual"
+            ? "device.tagPendingManual"
+            : "device.tagPendingLan",
+        ),
       ),
     );
   }
@@ -451,11 +565,11 @@ function buildDeviceRow(
   }
   let availability = "";
   if (d.trusted) {
-    availability = d.online ? "在线" : "离线";
+    availability = t(d.online ? "device.online" : "device.offline");
   } else if (d.source === "manual") {
-    availability = d.online ? "已发现" : "手动地址";
+    availability = t(d.online ? "device.discovered" : "device.manualAddress");
   } else {
-    availability = "mDNS 发现";
+    availability = t("device.mdns");
   }
   if (metaLine1.childElementCount > 0) {
     metaLine1.append(makeEl("span", "dot", "·"));
@@ -469,7 +583,7 @@ function buildDeviceRow(
     fp.title = formatFp(d.fingerprint);
     metaLine2.append(fp);
   } else if (d.source === "manual") {
-    metaLine2.append(makeEl("span", "", "证书指纹配对时验证"));
+    metaLine2.append(makeEl("span", "", t("device.fpPending")));
   }
   if (metaLine2.childElementCount > 0) {
     meta.append(metaLine2);
@@ -484,7 +598,7 @@ function buildDeviceRow(
   if (isActive) {
     if (s.connection.state === "error") {
       primary.classList.add("btn-outline-accent");
-      primary.textContent = "重试";
+      primary.textContent = t("device.retry");
       primary.addEventListener("click", (ev) => {
         ev.stopPropagation();
         selectedKey = d.key;
@@ -492,7 +606,7 @@ function buildDeviceRow(
       });
     } else {
       primary.classList.add("btn-outline");
-      primary.textContent = "断开";
+      primary.textContent = t("device.disconnect");
       primary.addEventListener("click", (ev) => {
         ev.stopPropagation();
         void run(() => Controller.disconnect());
@@ -500,7 +614,7 @@ function buildDeviceRow(
     }
   } else if (d.trusted) {
     primary.classList.add("btn-outline-accent");
-    primary.textContent = "连接";
+    primary.textContent = t("device.connect");
     primary.addEventListener("click", (ev) => {
       ev.stopPropagation();
       selectedKey = d.key;
@@ -508,10 +622,10 @@ function buildDeviceRow(
     });
   } else {
     primary.classList.add("btn-outline-accent");
-    primary.textContent = pairingBusy ? "配对中" : "配对";
+    primary.textContent = t(pairingBusy ? "device.pairing" : "device.pair");
     primary.disabled = pairingBusy || !d.endpoint;
     if (!d.endpoint) {
-      primary.title = "设备缺少可用地址，无法配对";
+      primary.title = t("device.noEndpointPair");
     }
     primary.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -522,7 +636,11 @@ function buildDeviceRow(
   actions.append(primary);
 
   if (confirmForgetKey === d.key) {
-    const confirmBtn = makeEl("button", "btn btn-danger btn-row btn-confirm", "确认移除");
+    const confirmBtn = makeEl(
+      "button",
+      "btn btn-danger btn-row btn-confirm",
+      t("device.confirmRemove"),
+    );
     confirmBtn.type = "button";
     confirmBtn.disabled = pairingBusy;
     confirmBtn.addEventListener("click", (ev) => {
@@ -537,14 +655,14 @@ function buildDeviceRow(
     });
     actions.append(confirmBtn);
   } else {
-    const removeBtn = makeEl("button", "link-button", "移除");
+    const removeBtn = makeEl("button", "link-button", t("device.remove"));
     removeBtn.type = "button";
     removeBtn.disabled = pairingBusy;
     removeBtn.title = d.trusted
-      ? "从信任列表移除该设备"
+      ? t("device.removeTrustedTitle")
       : d.source === "manual"
-        ? "移除手动添加的地址"
-        : "忽略本次 mDNS 发现";
+        ? t("device.removeManualTitle")
+        : t("device.removeMdnsTitle");
     removeBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       if (d.trusted) {
@@ -631,7 +749,7 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
   const stampKey = `${cs}:${conn.deviceKey}:${conn.sessionId}`;
   if (stampKey !== lastStampKey) {
     lastStampKey = stampKey;
-    dom.stateStamp.textContent = pres.stamp;
+    dom.stateStamp.textContent = t(pres.stampKey);
     dom.stateStamp.classList.remove("stamp-in");
     void dom.stateStamp.offsetWidth;
     dom.stateStamp.classList.add("stamp-in");
@@ -643,18 +761,21 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
 
   if (active) {
     dom.readoutDevice.textContent =
-      conn.deviceName || activeDevice?.name || "远程设备";
+      localizeDeviceName(conn.deviceName) ||
+      localizeDeviceName(activeDevice?.name ?? "") ||
+      t("device.remote");
     dom.readoutEndpoint.textContent =
       conn.endpoint || activeDevice?.endpoint || "";
   } else if (eff) {
-    dom.readoutDevice.textContent = eff.name || "未命名设备";
+    dom.readoutDevice.textContent =
+      localizeDeviceName(eff.name) || t("device.unnamed");
     dom.readoutEndpoint.textContent = eff.endpoint || "";
   } else {
-    dom.readoutDevice.textContent = "从左侧选择一台接收端";
+    dom.readoutDevice.textContent = t("console.selectDevice");
     dom.readoutEndpoint.textContent = "";
   }
 
-  const errorLine = conn.lastError || s.lastError || "";
+  const errorLine = localizeBackend(conn.lastError || s.lastError || "");
   dom.readoutError.hidden = !errorLine;
   dom.readoutError.textContent = errorLine;
 
@@ -669,23 +790,26 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
 
   if (cs === "controlling") {
     setControlButton(
-      "停止远程控制",
+      t("control.stop"),
       "btn-stop",
       false,
-      "正在捕获本机键盘、鼠标与触控板，本地指针已锁定并隐藏。按 Ctrl+Option+Esc 可立即释放。",
+      t("control.hint.capturing"),
       true,
       () => {
         void run(() => Controller.stopControl());
       },
     );
   } else if (cs === "connected") {
-    const targetName = conn.deviceName || activeDevice?.name || "接收端";
+    const targetName =
+      localizeDeviceName(conn.deviceName) ||
+      localizeDeviceName(activeDevice?.name ?? "") ||
+      t("device.receiver");
     if (s.permissions.ready) {
       setControlButton(
-        "开始远程控制",
+        t("control.start"),
         "btn-primary",
         false,
-        `已连接 ${targetName}。开始后将锁定本地光标并转发全部键鼠输入，按 Ctrl+Option+Space 或点击停止释放。`,
+        t("control.hint.connectedReady", { target: targetName }),
         false,
         () => {
           void run(() => Controller.startControl());
@@ -693,29 +817,31 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
       );
     } else {
       setControlButton(
-        "开始远程控制",
+        t("control.start"),
         "btn-primary",
         true,
-        "需要先完成上方「辅助功能」与「输入监控」授权，才能捕获输入。",
+        t("control.hint.needPermissions"),
         false,
         null,
       );
     }
   } else if (cs === "connecting" || cs === "reconnecting") {
-    const label = cs === "connecting" ? "正在连接…" : "正在重新连接…";
+    const label = t(
+      cs === "connecting" ? "control.connecting" : "control.reconnecting",
+    );
     const hint =
       cs === "reconnecting" && conn.lastError
-        ? "会话中断，正在按退避间隔自动重连；恢复后可继续控制。"
-        : "正在建立 TLS 1.3 加密会话，就绪后即可开始远程控制。";
+        ? t("control.hint.reconnecting")
+        : t("control.hint.tls");
     setControlButton(label, "btn-primary", true, hint, false, null);
   } else if (cs === "error") {
     const targetKey = conn.deviceKey || eff?.key || "";
     if (targetKey) {
       setControlButton(
-        "重试连接",
+        t("control.retryConnect"),
         "btn-primary",
         false,
-        "连接未建立。确认接收端在线、地址无误且已配对，然后重试。",
+        t("control.hint.connectFailed"),
         false,
         () => {
           void run(() => Controller.connectDevice(targetKey));
@@ -723,39 +849,40 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
       );
     } else {
       setControlButton(
-        "连接设备",
+        t("control.connectDevice"),
         "btn-primary",
         true,
-        "设备已不在名册中，请重新添加地址。",
+        t("control.hint.deviceGone"),
         false,
         null,
       );
     }
   } else if (!eff) {
     setControlButton(
-      "开始远程控制",
+      t("control.start"),
       "btn-primary",
       true,
-      "先从左侧名册选择已配对设备，或添加一台接收端地址。",
+      t("control.hint.noSelection"),
       false,
       null,
     );
   } else if (eff.trusted) {
     if (!eff.endpoint) {
       setControlButton(
-        "设备缺少地址",
+        t("control.missingEndpoint"),
         "btn-primary",
         true,
-        "该设备没有可用地址，请重新添加地址或等待 mDNS 发现。",
+        t("control.hint.missingEndpoint"),
         false,
         null,
       );
     } else {
+      const targetName = localizeDeviceName(eff.name) || t("device.receiver");
       setControlButton(
-        "连接设备",
+        t("control.connectDevice"),
         "btn-primary",
         false,
-        `与 ${eff.name || "接收端"} 建立加密会话。首次使用前请确认已完成配对。`,
+        t("control.connectHint", { target: targetName }),
         false,
         () => {
           selectedKey = eff.key;
@@ -767,10 +894,10 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
     const busy = s.pairing.active;
     const canPair = Boolean(eff.endpoint) && !busy;
     const hint = busy
-      ? "已有配对流程进行中。"
-      : "首次连接需要双方核对 6 位验证码，配对成功后会自动连接。";
+      ? t("control.hint.pairingBusy")
+      : t("control.hint.pairingIntro");
     setControlButton(
-      busy ? "配对进行中…" : "配对设备",
+      t(busy ? "control.pairingInProgress" : "control.pairDevice"),
       "btn-primary",
       !canPair,
       hint,
@@ -791,10 +918,14 @@ function renderLogs(s: AppState): void {
     return;
   }
   lastLogsKey = key;
-  dom.logCount.textContent = `${logs.length} 行`;
+  dom.logCount.textContent = tCount(
+    "log.count.one",
+    "log.count.other",
+    logs.length,
+  );
   dom.logLines.replaceChildren();
   if (logs.length === 0) {
-    dom.logLines.append(makeEl("div", "log-empty", "暂无日志。连接、配对与权限事件会记录在这里。"));
+    dom.logLines.append(makeEl("div", "log-empty", t("log.empty")));
     return;
   }
   const visible = logs.slice(-160);
@@ -804,7 +935,7 @@ function renderLogs(s: AppState): void {
     row.append(
       makeEl("span", "log-time", clockTime(line.time)),
       makeEl("span", "log-level", line.level),
-      makeEl("span", "log-msg", line.message),
+      makeEl("span", "log-msg", localizeBackend(line.message)),
     );
     dom.logLines.append(row);
   }
@@ -829,8 +960,8 @@ function renderCodeDigits(code: string, animate: boolean): void {
     void container.offsetWidth;
     container.classList.add("animate");
   }
-  const label = code ? code.split("").join(" ") : "等待验证码";
-  container.setAttribute("aria-label", `6 位验证码：${label}`);
+  const label = code ? code.split("").join(" ") : t("pair.codeWaiting");
+  container.setAttribute("aria-label", t("pair.codeAria", { code: label }));
 }
 
 function renderPairing(s: AppState): void {
@@ -850,20 +981,23 @@ function renderPairing(s: AppState): void {
 
   {
     dom.pairingStep.textContent = PAIR_STEP_LABEL[p.state] ?? p.state.toUpperCase();
-    dom.pairingPeer.textContent = p.deviceName || "接收端";
+    dom.pairingPeer.textContent =
+      localizeDeviceName(p.deviceName) || t("device.receiver");
     dom.pairingEndpoint.textContent = p.endpoint || "";
     dom.pairingFp.textContent = p.fingerprint
       ? formatFp(p.fingerprint)
-      : "等待对端证书…";
+      : t("pair.waitingCert");
 
     const awaiting = p.state === "awaiting";
     const submitting = p.state === "submitting";
     const fallbackMessage = awaiting
-      ? "请核对接收端屏幕上显示的同一组数字。"
+      ? t("pair.msg.awaiting")
       : p.state === "connecting"
-        ? "正在与接收端建立加密连接并获取验证码…"
-        : "等待接收端确认，请让对方管理员批准本次配对…";
-    dom.pairingMessage.textContent = p.message || fallbackMessage;
+        ? t("pair.msg.connecting")
+        : t("pair.msg.submitting");
+    dom.pairingMessage.textContent = p.message
+      ? localizeBackend(p.message)
+      : fallbackMessage;
 
     const code = p.code.replace(/[^0-9]/g, "");
     if (code !== lastCodeKey) {
@@ -874,9 +1008,12 @@ function renderPairing(s: AppState): void {
     dom.pairApprove.disabled = !awaiting || code.length === 0;
     dom.pairReject.disabled = !awaiting || code.length === 0;
     dom.pairCancel.disabled = false;
-    dom.pairApprove.textContent = submitting ? "等待接收端确认…" : "一致，确认配对";
-    dom.pairCancel.textContent =
-      p.state === "connecting" ? "取消连接" : "取消本次配对";
+    dom.pairApprove.textContent = t(
+      submitting ? "pair.approveSubmitting" : "pair.approve",
+    );
+    dom.pairCancel.textContent = t(
+      p.state === "connecting" ? "pair.cancelConnect" : "pair.cancel",
+    );
   }
 }
 
@@ -938,13 +1075,18 @@ async function copyFingerprint(): Promise<void> {
     ta.remove();
   }
   if (copied) {
-    showToast("已复制本机指纹");
+    showToast(t("toast.fpCopied"));
   } else {
-    showToast("无法写入剪贴板，请手动选择指纹文本复制", "error");
+    showToast(t("toast.fpCopyFailed"), "error");
   }
 }
 
 function bindStaticEvents(): void {
+  dom.themeToggle.addEventListener("click", toggleTheme);
+  dom.langToggle.addEventListener("click", () => {
+    toggleLang();
+    applyLanguage();
+  });
   dom.fpChip.addEventListener("click", () => {
     void copyFingerprint();
   });
@@ -1058,12 +1200,14 @@ function bindStaticEvents(): void {
 }
 
 async function boot(): Promise<void> {
+  initTheme();
+  applyLanguage();
   bindStaticEvents();
   try {
     state = await Controller.getState();
     render();
   } catch (err) {
-    showToast(`无法读取应用状态：${errorText(err)}`, "error");
+    showToast(t("toast.readState", { error: errorText(err) }), "error");
   }
   events.status.on((next) => {
     state = next;
