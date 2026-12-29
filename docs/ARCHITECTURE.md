@@ -125,7 +125,8 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 | `internal/logging` | 线程安全的滚动文件日志（5 MiB 轮转），可选行回调给 UI。 |
 | `internal/receiver` | TLS 监听、单活动会话、配对状态机（pending/approve/reject/过期）、输入接收与顺序投递、连接状态。 |
 | `internal/sender` | 发起配对、拨号（证书固定）、心跳、延迟统计、事件发送、读循环与断开通知。 |
-| `internal/wininject` | Windows 注入器：独立锁定线程、桌面切换、`SendInput`、键位映射、修饰键引用计数、鼠标/滚轮累积、释放全部按键。 |
+| `internal/wininject` | Windows 注入器：独立锁定线程、桌面切换、`SendInput`、键位映射、修饰键引用计数、鼠标/滚轮累积、绝对坐标映射（`MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`）、显示器枚举、释放全部按键。 |
+| `internal/multiscreen` | 多屏坐标映射与跨屏边缘切换状态机：按双方显示器拓扑计算边界、进入/返回边缘与归一化绝对坐标；单屏配置保持禁用。 |
 | `internal/service` | Windows 服务安装/卸载、会话监督、助手启动器、命名管道 IPC（控制通道 + 会话输入通道）。 |
 | 根目录 `main.go` / `controller.go` | MyGo 应用入口（含托盘菜单与全局热键）与绑定服务，仅构建 macOS 发送端（`//go:build darwin`）；`main_other.go` 为其他平台的占位入口。 |
 | `cmd/lan-input-service` | Windows 服务、助手 agent、管理 CLI（`install`/`uninstall`/`start`/`stop`/`ctl`）以及前台交互测试模式 `interactive`。 |
@@ -199,6 +200,7 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 | `0x09` | Ping | JSON `{id, ts}` | C→S |
 | `0x0A` | Pong | JSON `{id, ts}` | S→C |
 | `0x0B` | Clipboard | 二进制 Clipboard（文本 + SHA-256 哈希） | 双向 |
+| `0x0C` | DisplayTopology | JSON `{displays: [{id, x, y, width, height, scale, primary}]}`（最多 16 块屏幕） | 双向 |
 | `0x20` | Input | 二进制 InputEvent | C→S |
 | `0x30` | IPCRelease（仅本地命名管道） | 空 | 服务→助手 |
 
@@ -209,12 +211,12 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 ```
 offset size 字段
 0      1    version = 1
-1      1    kind: 1=KeyDown 2=KeyUp 3=MouseMove 4=MouseDown 5=MouseUp 6=Scroll 7=Zoom
+1      1    kind: 1=KeyDown 2=KeyUp 3=MouseMove 4=MouseDown 5=MouseUp 6=Scroll 7=Zoom 8=MouseMoveAbs
 2      2    flags (uint16 LE): bit0=precise scroll (触控板连续滚动)
 4      2    code (uint16 LE): 键盘为 portable Key 枚举；鼠标按键 0=左 1=右 2=中 3=后退 4=前进
 6      2    mods (uint16 LE): bit0 Shift, bit1 Ctrl, bit2 Alt, bit3 Meta(Cmd), bit4 CapsLock, bit5 Fn, bit6 NumPad
-8      4    x (float32 LE): 鼠标相对 dx；Scroll 时为水平滚动（detents，可带小数）
-12     4    y (float32 LE): 鼠标相对 dy；Scroll 时为垂直滚动（detents，正值向上）；Zoom 时为缩放增量（正值放大，限幅 ±0.5）
+8      4    x (float32 LE): 鼠标相对 dx；Scroll 时为水平滚动（detents，可带小数）；MouseMoveAbs 时为接收端虚拟桌面归一化 X（0..1）
+12     4    y (float32 LE): 鼠标相对 dy；Scroll 时为垂直滚动（detents，正值向上）；Zoom 时为缩放增量（正值放大，限幅 ±0.5）；MouseMoveAbs 时为归一化 Y（0..1）
 16     8    seq (uint64 LE): 会话内严格递增，用于顺序与丢包/重放检测
 24     8    timestampUs (int64 LE): 发送端 Unix 微秒时间戳，用于延迟诊断
 32     1    textLen (0..32)
@@ -232,10 +234,13 @@ offset size 字段
 
 ### 5.4 坐标与滚动
 
-- 鼠标采用相对位移（事件 tap 的 `deltaX/deltaY`），激活远程模式时 `CGAssociateMouseAndMouseCursorPosition(false)` 把光标锁定，隐藏本机指针；Windows 端累加浮点位移并按整像素 `MOUSEEVENTF_MOVE` 注入。
-- 触控板连续滚动使用 point delta 换算为 detents（约 20 px = 1 detent，带 `precise` 标志）；普通滚轮用 line delta。Windows 端按 120 units/notch 累积注入 `MOUSEEVENTF_WHEEL/HWHEEL`。灵敏度可在后续做成设置项。
+- 会话建立后接收端立即发送 `DisplayTopology`（`0x0C`）报告本机显示器布局；发送端开始控制前也用同一帧发送本机布局。发送端用 `CGGetActiveDisplayList` + `CGDisplayBounds` 枚举 macOS 屏幕，接收端用 `EnumDisplayMonitors`（交互模式直接枚举；服务模式由会话内助手经命名管道上报）。
+- 单屏行为保持不变：当双方都只有一块屏幕时（或未收到拓扑），继续使用相对位移 `KindMouseMove`、光标锁定/隐藏与 `MOUSEEVENTF_MOVE`，不启用边缘切换。
+- 多屏配置（任一方超过一块屏幕）启用 `internal/multiscreen` 状态机：默认远程桌面位于本机右侧（`RemoteSide=Right`）。指针越过本机屏幕并集右边缘时切换到远程，按垂直相对位置映射到远程屏幕并集左边缘，发送归一化绝对坐标 `KindMouseMoveAbs`；远程指针越过远程左边缘时切回本机，恢复并显示光标、把本机光标放到右边缘对应高度，同时 `Control{active:false}` 释放远程按键。远程移动按双方屏幕并集尺寸比例缩放。本机状态时 CGEventTap 放行事件给 macOS 应用，远程状态时吞掉并转发。
+- 光标锁定/隐藏覆盖所有活动显示器：`CGDisplayHideCursor` 按显示器计数，C 侧记录隐藏过的显示器列表并在恢复时逐个显示，避免多屏下只隐藏主屏。
+- Windows 注入侧把归一化坐标换算为 0..65535 并用 `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` 注入，覆盖整个虚拟桌面（含负坐标显示器）；`KindMouseMove` 仍走相对路径。
+- 触控板连续滚动使用 point delta 换算为 detents（约 24 px = 1 detent，带 `precise` 标志）；普通滚轮用 line delta。Windows 端按 120 units/notch 累积注入 `MOUSEEVENTF_WHEEL/HWHEEL`。
 - 触控板捏合缩放从 CGEvent 手势事件（type 29，subtype 8，私有字段 113 为缩放增量）捕获为 `KindZoom`；Windows 端按 0.125 增量 = 1 notch 累积后注入 `Ctrl + MOUSEEVENTF_WHEEL`（用户已按住 Ctrl 时不重复合成）。
-- 多屏坐标映射、跨屏边缘切换、绝对坐标定位属于扩展方向；MVP 用相对位移避免 DPI 与多显示器坐标换算。
 
 ### 5.5 剪贴板同步
 
@@ -283,7 +288,7 @@ offset size 字段
 | 方向 | 接入点 |
 |---|---|
 | 剪贴板同步 | 纯文本同步已实现（`FrameClipboard`，见 5.5）；图片/文件等富剪贴板格式可在同一帧类型下增加 MIME 类型扩展。 |
-| 多屏坐标映射 / 跨屏边缘切换 | 在 `Control` 中增加绝对坐标与屏幕拓扑（`DisplayTopology` 消息）；发送端用 `CGGetActiveDisplayList`，接收端用 `EnumDisplayMonitors`；改为绝对坐标 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`。 |
+| 多屏坐标映射 / 跨屏边缘切换 | 已实现：`FrameDisplayTopology`（`0x0C`）双向携带布局；发送端 `CGGetActiveDisplayList` 枚举并在多屏时启用 `internal/multiscreen` 边缘状态机；接收端 `EnumDisplayMonitors` 枚举，Windows 注入使用 `KindMouseMoveAbs` 与 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`。单屏配置保持原相对位移路径。 |
 | 屏幕画面回传 | 独立模块（采集、编码、传输），可评估 RustDesk 的独立组件或 WebRTC；注意 AGPL 边界。 |
 | 热键自定义 | 将热键从固定的 Ctrl+Option+Space 改为配置（键码 + 修饰键），Windows 端可选全局键释放。 |
 | 移动端控制端 | 复用 `internal/sender` 协议包，实现触屏相对/绝对指针与软键盘文本注入；配对与信任模型不变。 |

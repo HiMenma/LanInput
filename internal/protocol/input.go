@@ -27,10 +27,14 @@ const (
 	KindMouseUp   EventKind = 5
 	KindScroll    EventKind = 6
 	KindZoom      EventKind = 7
+	// KindMouseMoveAbs moves the remote pointer to an absolute position on
+	// the receiver's virtual desktop. X and Y are normalized to [0,1] across
+	// the receiver's reported DisplayTopology bounds.
+	KindMouseMoveAbs EventKind = 8
 )
 
 // IsValid reports whether k is a known event kind.
-func (k EventKind) IsValid() bool { return k >= KindKeyDown && k <= KindZoom }
+func (k EventKind) IsValid() bool { return k >= KindKeyDown && k <= KindMouseMoveAbs }
 
 // MaxZoomDelta bounds the magnification delta carried by one KindZoom event.
 // macOS reports trackpad pinch as an incremental scale change (0.1 = 10%);
@@ -260,6 +264,14 @@ func (e InputEvent) Validate() error {
 	case KindMouseMove, KindMouseDown, KindMouseUp, KindScroll, KindZoom:
 		if e.Text != "" {
 			return errors.New("protocol: non-key event must not carry text")
+		}
+	case KindMouseMoveAbs:
+		if e.Text != "" {
+			return errors.New("protocol: non-key event must not carry text")
+		}
+		if math.IsNaN(float64(e.X)) || math.IsInf(float64(e.X), 0) || e.X < 0 || e.X > 1 ||
+			math.IsNaN(float64(e.Y)) || math.IsInf(float64(e.Y), 0) || e.Y < 0 || e.Y > 1 {
+			return fmt.Errorf("protocol: absolute mouse position out of range (%v,%v)", e.X, e.Y)
 		}
 	}
 	return nil

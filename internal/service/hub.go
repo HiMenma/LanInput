@@ -25,6 +25,7 @@ type AgentHub struct {
 	sessionID uint32
 	conn      net.Conn
 	clipText  string
+	topology  protocol.DisplayTopology
 }
 
 // NewAgentHub creates a hub with no agent connected.
@@ -56,6 +57,7 @@ func (h *AgentHub) Expect(token string, sessionID uint32) {
 	h.token = token
 	h.sessionID = sessionID
 	h.clipText = ""
+	h.topology = protocol.DisplayTopology{}
 	h.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -106,30 +108,43 @@ func (h *AgentHub) HandleConn(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Time{})
 	h.logf("info", "session agent connected: session=%d pid=%d desktop=%q", init.SessionID, init.PID, init.Desktop)
 
-	// The agent pushes local clipboard changes as FrameClipboard frames after
-	// AgentInit; anything else is ignored for forward compatibility.
+	// The agent pushes local clipboard changes as FrameClipboard frames and
+	// its display layout as FrameDisplayTopology after AgentInit; anything else
+	// is ignored for forward compatibility.
 	for {
 		typ, payload, err := protocol.ReadFrame(conn)
 		if err != nil {
 			break
 		}
-		if typ != protocol.FrameClipboard {
-			continue
+		switch typ {
+		case protocol.FrameClipboard:
+			msg, err := protocol.DecodeClipboard(payload)
+			if err != nil {
+				h.logf("warn", "agent pipe: invalid clipboard frame: %v", err)
+				continue
+			}
+			h.mu.Lock()
+			if h.conn == conn {
+				h.clipText = msg.Text
+			}
+			h.mu.Unlock()
+		case protocol.FrameDisplayTopology:
+			var topo protocol.DisplayTopology
+			if err := json.Unmarshal(payload, &topo); err != nil || topo.Validate() != nil {
+				h.logf("warn", "agent pipe: invalid display topology frame")
+				continue
+			}
+			h.mu.Lock()
+			if h.conn == conn {
+				h.topology = topo.Clone()
+			}
+			h.mu.Unlock()
 		}
-		msg, err := protocol.DecodeClipboard(payload)
-		if err != nil {
-			h.logf("warn", "agent pipe: invalid clipboard frame: %v", err)
-			continue
-		}
-		h.mu.Lock()
-		if h.conn == conn {
-			h.clipText = msg.Text
-		}
-		h.mu.Unlock()
 	}
 	h.mu.Lock()
 	if h.conn == conn {
 		h.conn = nil
+		h.topology = protocol.DisplayTopology{}
 	}
 	h.mu.Unlock()
 	h.logf("warn", "session agent disconnected: session=%d pid=%d", init.SessionID, init.PID)
@@ -200,6 +215,17 @@ func (h *AgentHub) ReleaseAll() error {
 		return nil
 	}
 	return err
+}
+
+// Topology returns the display layout last reported by the connected session
+// agent, or an empty topology when no agent is connected.
+func (h *AgentHub) Topology() protocol.DisplayTopology {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.conn == nil {
+		return protocol.DisplayTopology{}
+	}
+	return h.topology.Clone()
 }
 
 // ReadText implements receiver.Clipboard by returning the latest clipboard

@@ -23,19 +23,21 @@ const (
 	keyEventKeyUp    = 0x0002
 	keyEventScanCode = 0x0008
 
-	mouseEventMove     = 0x0001
-	mouseEventLeftDown = 0x0002
-	mouseEventLeftUp   = 0x0004
-	mouseEventRightDn  = 0x0008
-	mouseEventRightUp  = 0x0010
-	mouseEventMidDown  = 0x0020
-	mouseEventMidUp    = 0x0040
-	mouseEventXDown    = 0x0080
-	mouseEventXUp      = 0x0100
-	mouseEventWheel    = 0x0800
-	mouseEventHWheel   = 0x1000
-	xButton1           = 0x0001
-	xButton2           = 0x0002
+	mouseEventMove        = 0x0001
+	mouseEventLeftDown    = 0x0002
+	mouseEventLeftUp      = 0x0004
+	mouseEventRightDn     = 0x0008
+	mouseEventRightUp     = 0x0010
+	mouseEventMidDown     = 0x0020
+	mouseEventMidUp       = 0x0040
+	mouseEventXDown       = 0x0080
+	mouseEventXUp         = 0x0100
+	mouseEventWheel       = 0x0800
+	mouseEventHWheel      = 0x1000
+	mouseEventVirtualDesk = 0x4000
+	mouseEventAbsolute    = 0x8000
+	xButton1              = 0x0001
+	xButton2              = 0x0002
 
 	desktopReadObjects  = 0x0001
 	desktopWriteObjects = 0x0080
@@ -337,6 +339,28 @@ func (s *winSink) numLockOn() bool { return keyState(windows.VK_NUMLOCK)&1 != 0 
 
 func (s *winSink) mouseMove(dx, dy int32) error {
 	return sendInputs([]winInput{makeMouseInput(dx, dy, 0, mouseEventMove)})
+}
+
+// absoluteMouseMoveInput builds the MOUSEINPUT for an absolute pointer move
+// across the whole virtual desktop. dx and dy are normalized to [0,65535];
+// MOUSEEVENTF_VIRTUALDESK makes Windows map them onto all monitors instead of
+// only the primary display.
+func absoluteMouseMoveInput(dx, dy int32) winInput {
+	return makeMouseInput(dx, dy, 0, mouseEventMove|mouseEventAbsolute|mouseEventVirtualDesk)
+}
+
+func (s *winSink) mouseMoveAbs(dx, dy int32) error {
+	if dx < 0 {
+		dx = 0
+	} else if dx > 65535 {
+		dx = 65535
+	}
+	if dy < 0 {
+		dy = 0
+	} else if dy > 65535 {
+		dy = 65535
+	}
+	return sendInputs([]winInput{absoluteMouseMoveInput(dx, dy)})
 }
 
 func (s *winSink) mouseButton(button uint16, down bool) error {

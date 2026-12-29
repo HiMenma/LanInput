@@ -3,6 +3,7 @@ package wininject
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -73,6 +74,11 @@ func (f *fakeSink) takeBatches() [][]scanInput {
 
 func (f *fakeSink) mouseMove(dx, dy int32) error {
 	f.add(fmt.Sprintf("move:%d:%d", dx, dy))
+	return nil
+}
+
+func (f *fakeSink) mouseMoveAbs(dx, dy int32) error {
+	f.add(fmt.Sprintf("abs:%d:%d", dx, dy))
 	return nil
 }
 
@@ -519,6 +525,42 @@ func TestMouseAccumulationAndRelease(t *testing.T) {
 	if err := inj.Inject(protocol.InputEvent{Kind: protocol.KindMouseDown, Code: 99}); err == nil {
 		t.Fatal("invalid mouse button should fail")
 	}
+	expectOps(t, sk)
+}
+
+func TestAbsoluteMouseMapping(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	must(t, inj.SetActive(true))
+
+	// Normalized coordinates map onto the 0..65535 range used by
+	// MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK.
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindMouseMoveAbs, X: 0, Y: 0}))
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindMouseMoveAbs, X: 0.5, Y: 0.25}))
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindMouseMoveAbs, X: 1, Y: 1}))
+	expectOps(t, sk, "abs:0:0", "abs:32768:16384", "abs:65535:65535")
+
+	// Out-of-range and NaN values clamp to the nearest edge.
+	for _, tc := range []struct {
+		in   float64
+		want int32
+	}{
+		{-1, 0}, {0, 0}, {0.5, 32768}, {1, 65535}, {2, 65535}, {math.NaN(), 0},
+	} {
+		if got := absoluteMouseCoord(tc.in); got != tc.want {
+			t.Errorf("absoluteMouseCoord(%v) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestAbsoluteMoveClearsRelativeAccumulator(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	must(t, inj.SetActive(true))
+
+	// Leave 0.6 px of relative motion pending, then switch to absolute.
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindMouseMove, X: 0.6, Y: 0.6}))
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindMouseMoveAbs, X: 0.25, Y: 0.75}))
+	expectOps(t, sk, "abs:16384:49151")
+	must(t, inj.Inject(protocol.InputEvent{Kind: protocol.KindMouseMove, X: 0.6, Y: 0.6}))
 	expectOps(t, sk)
 }
 

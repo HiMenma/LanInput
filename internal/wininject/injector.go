@@ -32,6 +32,11 @@ type Config struct {
 	Logf func(format string, args ...any)
 }
 
+// Topology returns the current display layout as a protocol topology.
+func Topology() protocol.DisplayTopology {
+	return protocol.DisplayTopology{Displays: Displays()}
+}
+
 // scanInput is one hardware scan-code key event in a batch submitted to
 // SendInput. Order is preserved so down/up pairs reach the IME intact.
 type scanInput struct {
@@ -48,6 +53,9 @@ type sink interface {
 	scanKeys(events []scanInput) error
 	numLockOn() bool
 	mouseMove(dx, dy int32) error
+	// mouseMoveAbs moves the pointer to absolute virtual-desktop coordinates
+	// normalized to [0, 65535] (MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).
+	mouseMoveAbs(dx, dy int32) error
 	mouseButton(button uint16, down bool) error
 	scroll(dx, dy int32) error
 	// tick re-checks the input desktop and switches this thread onto it.
@@ -222,6 +230,8 @@ func (s *state) inject(e protocol.InputEvent) error {
 		return s.keyUp(e)
 	case protocol.KindMouseMove:
 		return s.mouseMove(e)
+	case protocol.KindMouseMoveAbs:
+		return s.mouseMoveAbs(e)
 	case protocol.KindMouseDown:
 		return s.mouseButton(e.Code, true)
 	case protocol.KindMouseUp:
@@ -507,6 +517,32 @@ func (s *state) mouseMove(e protocol.InputEvent) error {
 		return nil
 	}
 	return s.sk.mouseMove(dx, dy)
+}
+
+// mouseMoveAbs injects an absolute pointer move. e.X and e.Y are normalized
+// to [0,1] across the receiver's virtual desktop; Windows maps
+// MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK coordinates in [0,65535]
+// onto all monitors of the virtual desktop.
+func (s *state) mouseMoveAbs(e protocol.InputEvent) error {
+	dx := absoluteMouseCoord(float64(e.X))
+	dy := absoluteMouseCoord(float64(e.Y))
+	// Drop any fractional relative motion so it cannot leak into a later
+	// relative move after switching back.
+	s.moveX, s.moveY = 0, 0
+	return s.sk.mouseMoveAbs(dx, dy)
+}
+
+// absoluteMouseCoord maps a normalized [0,1] position to the 0..65535 range
+// used by MOUSEEVENTF_ABSOLUTE. Out-of-range and NaN inputs clamp to the
+// nearest edge.
+func absoluteMouseCoord(normalized float64) int32 {
+	if math.IsNaN(normalized) || normalized <= 0 {
+		return 0
+	}
+	if normalized >= 1 {
+		return 65535
+	}
+	return int32(math.Round(normalized * 65535))
 }
 
 func (s *state) mouseButton(button uint16, down bool) error {

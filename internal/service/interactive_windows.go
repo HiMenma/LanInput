@@ -94,6 +94,7 @@ func RunInteractive(opts InteractiveOptions) error {
 		HeartbeatMS:      cfg.HeartbeatMS,
 		HeartbeatTimeout: 12 * time.Second,
 		Clipboard:        clipboard.New(),
+		Topology:         wininject.Topology,
 	}, log)
 	if err := srv.Start(ctx); err != nil {
 		return fmt.Errorf("receiver: %w", err)

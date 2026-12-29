@@ -1,7 +1,10 @@
 #include "tap_darwin.h"
 #include "_cgo_export.h"
+#include <math.h>
 
 static CFMachPortRef g_tap = NULL;
+static CGDirectDisplayID g_hidden_displays[32];
+static int g_hidden_count = 0;
 
 // LI_EVENT_GESTURE is the undocumented Quartz gesture event type (29). It
 // carries trackpad pinch/rotate gestures that have no public CGEventType name.
@@ -11,9 +14,9 @@ static CFMachPortRef g_tap = NULL;
 #define LI_GESTURE_FIELD_SUBTYPE 110
 #define LI_GESTURE_FIELD_ZOOM 113
 
-// li_tap_callback intercepts every event in the mask and suppresses local
-// delivery by returning NULL. Events are handed to Go, which forwards them to
-// the paired Windows receiver while remote control is active.
+// li_tap_callback intercepts every event in the mask. Go decides per event
+// whether to suppress local delivery (remote control active) or return it
+// unchanged (pointer on the local desktop during edge switching).
 static CGEventRef li_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         // The system disabled the tap (usually because a callback was slow).
@@ -23,8 +26,13 @@ static CGEventRef li_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEve
         }
         return NULL;
     }
-    goTapCallback((uintptr_t)proxy, (uint32_t)type, (uintptr_t)event, (uintptr_t)refcon);
-    return NULL;
+    if (goTapCallback((uintptr_t)proxy, (uint32_t)type, (uintptr_t)event, (uintptr_t)refcon) != 0) {
+        // Suppress local delivery while the event is forwarded remotely.
+        return NULL;
+    }
+    // Pass the original event through to local applications (pointer is on
+    // the local desktop during edge switching).
+    return event;
 }
 
 CFMachPortRef li_tap_create(void) {
@@ -140,6 +148,28 @@ void li_read_raw(uintptr_t event_ptr, uint32_t type, li_raw_event *out) {
             out->text[i] = (uint16_t)buf[i];
         }
     }
+    switch (type) {
+    case kCGEventMouseMoved:
+    case kCGEventLeftMouseDown:
+    case kCGEventLeftMouseUp:
+    case kCGEventRightMouseDown:
+    case kCGEventRightMouseUp:
+    case kCGEventOtherMouseDown:
+    case kCGEventOtherMouseUp:
+    case kCGEventLeftMouseDragged:
+    case kCGEventRightMouseDragged:
+    case kCGEventOtherMouseDragged:
+    case kCGEventScrollWheel: {
+        // Global display coordinates (origin at the main display's top-left,
+        // spanning every monitor) so the edge state machine can track the
+        // pointer across multiple displays.
+        CGPoint p = CGEventGetLocation(event);
+        out->cursor_x = p.x;
+        out->cursor_y = p.y;
+        out->has_cursor = 1;
+        break;
+    }
+    }
 }
 
 int li_ax_trusted(void) {
@@ -172,14 +202,83 @@ int li_post_preflight(void) {
     return CGPreflightPostEventAccess() ? 1 : 0;
 }
 
+// li_cursor_hide_all hides the cursor on every active display. macOS tracks
+// the cursor hide count per display, so the displays are remembered and shown
+// again by li_cursor_show_all to keep the counts balanced.
+void li_cursor_hide_all(void) {
+    if (g_hidden_count > 0) {
+        return;
+    }
+    CGDirectDisplayID ids[32];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(32, ids, &count) != kCGErrorSuccess) {
+        return;
+    }
+    for (uint32_t i = 0; i < count && g_hidden_count < 32; i++) {
+        if (CGDisplayHideCursor(ids[i]) == kCGErrorSuccess) {
+            g_hidden_displays[g_hidden_count++] = ids[i];
+        }
+    }
+}
+
+void li_cursor_show_all(void) {
+    for (int i = 0; i < g_hidden_count; i++) {
+        CGDisplayShowCursor(g_hidden_displays[i]);
+    }
+    g_hidden_count = 0;
+}
+
 void li_cursor_lock(void) {
     // Detach the cursor from mouse movement so the local pointer stays put
-    // while relative deltas are forwarded, then hide it.
+    // while relative deltas are forwarded, then hide it on every display.
     CGAssociateMouseAndMouseCursorPosition(false);
-    CGDisplayHideCursor(kCGDirectMainDisplay);
+    li_cursor_hide_all();
 }
 
 void li_cursor_unlock(void) {
-    CGDisplayShowCursor(kCGDirectMainDisplay);
+    li_cursor_show_all();
     CGAssociateMouseAndMouseCursorPosition(true);
+}
+
+int li_cursor_location(double *x, double *y) {
+    CGEventRef ev = CGEventCreate(NULL);
+    if (ev == NULL) {
+        return 0;
+    }
+    CGPoint p = CGEventGetLocation(ev);
+    CFRelease(ev);
+    *x = (double)p.x;
+    *y = (double)p.y;
+    return 1;
+}
+
+void li_cursor_warp(double x, double y) {
+    CGWarpMouseCursorPosition(CGPointMake((CGFloat)x, (CGFloat)y));
+    // Warping can re-associate the cursor with the mouse; keep the pointer
+    // detached while remote control locks it.
+    if (g_hidden_count > 0) {
+        CGAssociateMouseAndMouseCursorPosition(false);
+    }
+}
+
+int li_displays(li_display *out, int max) {
+    CGDirectDisplayID ids[32];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(32, ids, &count) != kCGErrorSuccess) {
+        return 0;
+    }
+    int n = 0;
+    for (uint32_t i = 0; i < count && n < max; i++) {
+        CGRect b = CGDisplayBounds(ids[i]);
+        out[n].display_id = ids[i];
+        out[n].x = (int32_t)lround(b.origin.x);
+        out[n].y = (int32_t)lround(b.origin.y);
+        out[n].width = (int32_t)lround(b.size.width);
+        out[n].height = (int32_t)lround(b.size.height);
+        out[n].pixel_width = (int32_t)CGDisplayPixelsWide(ids[i]);
+        out[n].pixel_height = (int32_t)CGDisplayPixelsHigh(ids[i]);
+        out[n].is_main = CGDisplayIsMain(ids[i]) ? 1 : 0;
+        n++;
+    }
+    return n;
 }

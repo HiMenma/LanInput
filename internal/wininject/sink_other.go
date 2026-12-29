@@ -13,6 +13,7 @@ func (unsupportedSink) scanKey(uint16, bool, bool) error { return ErrUnsupported
 func (unsupportedSink) scanKeys([]scanInput) error       { return ErrUnsupported }
 func (unsupportedSink) numLockOn() bool                  { return true }
 func (unsupportedSink) mouseMove(int32, int32) error     { return ErrUnsupported }
+func (unsupportedSink) mouseMoveAbs(int32, int32) error  { return ErrUnsupported }
 func (unsupportedSink) mouseButton(uint16, bool) error   { return ErrUnsupported }
 func (unsupportedSink) scroll(int32, int32) error        { return ErrUnsupported }
 func (unsupportedSink) tick()                            {}
