@@ -32,13 +32,14 @@ const (
 )
 
 type app struct {
-	hwnd      uintptr
-	hInstance uintptr
-	hIcon     uintptr
-	font      uintptr
-	ownIcon   bool
-	trayAdded bool
-	mutex     windows.Handle
+	hwnd           uintptr
+	taskbarCreated uint32
+	hInstance      uintptr
+	hIcon          uintptr
+	font           uintptr
+	ownIcon        bool
+	trayAdded      bool
+	mutex          windows.Handle
 
 	ctrl *Controller
 
@@ -76,6 +77,9 @@ func Run() error {
 	runtime.LockOSThread()
 
 	a := &app{ctrl: NewController(PipeClient{})}
+	// Explorer broadcasts "TaskbarCreated" to top-level windows after it
+	// restarts and has rebuilt the notification area; re-add the tray icon then.
+	a.taskbarCreated = registerWindowMessage("TaskbarCreated")
 	currentApp = a
 
 	h, _, _ := procGetModuleHandleW.Call(0)
@@ -205,6 +209,11 @@ func (a *app) messageLoop() {
 
 func wndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	a := currentApp
+	if a != nil && a.taskbarCreated != 0 && uint32(message) == a.taskbarCreated {
+		a.trayAdded = false
+		a.addTray()
+		return 0
+	}
 	if a != nil {
 		if hwnd == a.hwnd {
 			switch uint32(message) {

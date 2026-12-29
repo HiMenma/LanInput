@@ -184,7 +184,7 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 - go-winio 创建命名管道时固定带 `FILE_PIPE_REJECT_REMOTE_CLIENTS`，远程（SMB）客户端在内核层被拒绝；配对管道只接受本地连接。
 - 配对管道只接受 `pairings`（列出待配对请求与 6 位 SAS 验证码）、`approve`、`reject` 三个操作，复用 `receiver.Server` 现有配对状态机、6 位 SAS 验证码与 `internal/trust` 信任列表：仍需发送端与接收端对同一请求都确认后才会写入信任列表。`pause`、`resume`、`allow-pairing`、`status` 等管理操作一律拒绝，仍只能通过管理员控制管道 `\\.\pipe\laninput-control`（`PipeSDDL` 仅 `SYSTEM`/`Administrators`）执行；输入注入权限、会话助手管道（`\\.\pipe\laninput-agent`）与信任模型均未放宽。
 - 客户端入口：`service.SendPairingControl` 与 `lan-input-service pair list|approve|reject`（当前控制台用户直接运行，无需提权）。
-- 托盘伴侣使用独立的本地伴随控制管道 `\\.\pipe\laninput-companion`：DACL 与配对管道完全相同（`SYSTEM` 全权 + 活动控制台用户 `GRGW`，受保护 DACL，拒绝远程客户端，控制台用户切换时重建）。它只接受 `status`、`pairings`、`approve`、`reject`、`pause`、`resume`、`allow-pairing`，复用 `HandleControl` 的语义，使当前桌面用户可以在普通权限的 GUI 中查看连接状态、批准/拒绝配对请求、暂停/恢复输入注入以及开关新配对。`pause`/`resume`/`allow-pairing` 属于本机用户的保护性开关（只会限制远程控制，不会授予注入能力）；管理员控制管道 `\\.\pipe\laninput-control` 的 `PipeSDDL`、`ctl` 命令、会话助手管道 `\\.\pipe\laninput-agent`、输入注入链路与信任模型均保持不变。
+- 托盘伴侣使用独立的本地伴随控制管道 `\\.\pipe\laninput-companion`：DACL 与配对管道完全相同（`SYSTEM` 全权 + 活动控制台用户 `GRGW`，受保护 DACL，拒绝远程客户端，控制台用户切换时重建）。它只接受 `status`、`pairings`、`approve`、`reject`、`pause`、`resume`、`allow-pairing`，复用 `HandleControl` 的语义，使当前桌面用户可以在普通权限的 GUI 中查看连接状态、批准/拒绝配对请求、暂停/恢复输入注入以及开关新配对。注意：`pause`/`resume`/`allow-pairing` 与管理员 `ctl` 一样是运行时状态（重启服务后恢复 `config.json`），其中 `resume` 会重新开启输入接收、`allow-pairing`（true）会重新允许新配对请求，属于放宽限制的开关；将该管道权限授予当前控制台用户即意味着信任该桌面用户本人及其会话内进程（DACL 只能隔离其他用户会话与远程机器，无法阻止同一用户会话内的其他进程）。管理员控制管道 `\\.\pipe\laninput-control` 的 `PipeSDDL`、`ctl` 命令、会话助手管道 `\\.\pipe\laninput-agent`、输入注入链路与信任模型均保持不变。
 
 ### 4.6 Windows 受控提示
 

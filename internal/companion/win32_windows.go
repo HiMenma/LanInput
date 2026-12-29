@@ -215,6 +215,7 @@ var (
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
 	procRegisterClassExW           = user32.NewProc("RegisterClassExW")
+	procRegisterWindowMessageW     = user32.NewProc("RegisterWindowMessageW")
 	procCreateWindowExW            = user32.NewProc("CreateWindowExW")
 	procDefWindowProcW             = user32.NewProc("DefWindowProcW")
 	procGetMessageW                = user32.NewProc("GetMessageW")
@@ -340,4 +341,9 @@ func (a *app) enable(hwnd uintptr, on bool) {
 		v = 1
 	}
 	procEnableWindow.Call(hwnd, v)
+}
+
+func registerWindowMessage(name string) uint32 {
+	r, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(utf16Ptr(name))))
+	return uint32(r)
 }
