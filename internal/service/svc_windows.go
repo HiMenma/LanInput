@@ -193,6 +193,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		Port:             cfg.Port,
 		AllowPairing:     cfg.AllowPairing,
 		Paused:           !cfg.AcceptOnStart,
+		HeartbeatMS:      cfg.HeartbeatMS,
 		HeartbeatTimeout: 12 * time.Second,
 	}, log)
 	if err := srv.Start(ctx); err != nil {
