@@ -21,6 +21,8 @@ typedef struct {
     double line_y;
     double point_x;
     double point_y;
+    uint32_t gesture_subtype;
+    double gesture_value;
     uint32_t text_len;
     uint16_t text[8];
 } li_raw_event;

@@ -14,6 +14,7 @@ const zh = {
   "header.permissionsAria": "系统权限状态",
   "fp.label": "指纹",
   "common.copy": "复制",
+  "common.save": "保存",
 
   // Theme & language switches
   "theme.label.light": "浅色",
@@ -102,12 +103,29 @@ const zh = {
   "metrics.session": "会话 / SESSION",
   "shortcut.toggle": "切换远程控制",
   "shortcut.release": "紧急释放",
+  "shortcut.customize": "自定义",
+  "shortcut.settingsSection": "HOTKEYS / 热键设置",
+  "shortcut.settingsTitle": "自定义快捷键",
+  "shortcut.settingsDesc":
+    "点击输入框后按下新的组合键（需包含 Ctrl、Option、Shift 或 Command）。全局释放热键留空可禁用。",
+  "shortcut.toggleLabel": "切换远程控制",
+  "shortcut.releaseLabel": "全局释放热键（可选）",
+  "shortcut.releaseHint": "控制中按下可立即释放并停止本地捕获",
+  "shortcut.clearRelease": "禁用",
+  "shortcut.disabled": "已禁用",
+  "shortcut.resetDefaults": "恢复默认",
+  "shortcut.pressKeys": "请按下快捷键…",
+  "shortcut.saved": "快捷键已保存",
+  "shortcut.errEmptyToggle": "切换热键不能为空",
+  "shortcut.errModifier": "快捷键至少需要一个修饰键（Ctrl / Option / Shift / Command）",
+  "shortcut.errUnsupportedKey": "不支持该按键：{key}，请使用字母、数字、F1-F20 或常用功能键",
+  "shortcut.errConflict": "切换热键与全局释放热键不能相同",
   "control.start": "开始远程控制",
   "control.stop": "停止远程控制",
   "control.hint.capturing":
-    "正在捕获本机键盘、鼠标与触控板，本地指针已锁定并隐藏。按 Ctrl+Option+Esc 可立即释放。",
+    "正在捕获本机键盘、鼠标与触控板，本地指针已锁定并隐藏。按 {release} 可立即释放。",
   "control.hint.connectedReady":
-    "已连接 {target}。开始后将锁定本地光标并转发全部键鼠输入，按 Ctrl+Option+Space 或点击停止释放。",
+    "已连接 {target}。开始后将锁定本地光标并转发全部键鼠输入，按 {toggle} 或点击停止释放。",
   "control.hint.needPermissions":
     "需要先完成上方「辅助功能」与「输入监控」授权，才能捕获输入。",
   "control.connecting": "正在连接…",
@@ -150,6 +168,7 @@ const zh = {
   "pair.reject": "不一致，拒绝",
   "pair.approve": "一致，确认配对",
   "pair.cancel": "取消本次配对",
+  "pair.cancelModal": "取消",
   "pair.cancelConnect": "取消连接",
   "pair.waitingCert": "等待对端证书…",
   "pair.msg.awaiting": "请核对接收端屏幕上显示的同一组数字。",
@@ -175,6 +194,7 @@ const en: Record<MessageKey, string> = {
   "header.permissionsAria": "System permission status",
   "fp.label": "Fingerprint",
   "common.copy": "Copy",
+  "common.save": "Save",
 
   // Theme & language switches
   "theme.label.light": "Light",
@@ -263,12 +283,29 @@ const en: Record<MessageKey, string> = {
   "metrics.session": "SESSION",
   "shortcut.toggle": "Toggle remote control",
   "shortcut.release": "Emergency release",
+  "shortcut.customize": "Customize",
+  "shortcut.settingsSection": "HOTKEYS",
+  "shortcut.settingsTitle": "Custom shortcuts",
+  "shortcut.settingsDesc":
+    "Click a field and press a new combination (must include Ctrl, Option, Shift, or Command). Leave the release hotkey empty to disable it.",
+  "shortcut.toggleLabel": "Toggle remote control",
+  "shortcut.releaseLabel": "Global release hotkey (optional)",
+  "shortcut.releaseHint": "Press while controlling to release immediately",
+  "shortcut.clearRelease": "Disable",
+  "shortcut.disabled": "Disabled",
+  "shortcut.resetDefaults": "Reset defaults",
+  "shortcut.pressKeys": "Press a key combination…",
+  "shortcut.saved": "Shortcuts saved",
+  "shortcut.errEmptyToggle": "Toggle shortcut cannot be empty",
+  "shortcut.errModifier": "Shortcut needs at least one modifier (Ctrl / Option / Shift / Command)",
+  "shortcut.errUnsupportedKey": "Unsupported key: {key}. Use letters, digits, F1–F20, or common navigation keys",
+  "shortcut.errConflict": "Toggle and release shortcuts must be different",
   "control.start": "Start remote control",
   "control.stop": "Stop remote control",
   "control.hint.capturing":
-    "Capturing local keyboard, mouse, and trackpad input. The local pointer is locked and hidden. Press Ctrl+Option+Esc to release immediately.",
+    "Capturing local keyboard, mouse, and trackpad input. The local pointer is locked and hidden. Press {release} to release immediately.",
   "control.hint.connectedReady":
-    "Connected to {target}. Starting locks the local cursor and forwards all keyboard and mouse input. Press Ctrl+Option+Space or click Stop to release.",
+    "Connected to {target}. Starting locks the local cursor and forwards all keyboard and mouse input. Press {toggle} or click Stop to release.",
   "control.hint.needPermissions":
     "Grant Accessibility and Input Monitoring permissions above before capturing input.",
   "control.connecting": "Connecting…",
@@ -314,6 +351,7 @@ const en: Record<MessageKey, string> = {
   "pair.reject": "Mismatch, reject",
   "pair.approve": "Match, confirm pairing",
   "pair.cancel": "Cancel pairing",
+  "pair.cancelModal": "Cancel",
   "pair.cancelConnect": "Cancel connection",
   "pair.waitingCert": "Waiting for peer certificate…",
   "pair.msg.awaiting":
@@ -373,6 +411,7 @@ const BACKEND_EN_PREFIX: ReadonlyArray<readonly [string, string]> = [
   ["移除信任失败：", "Failed to remove trusted device: "],
   ["无法连接设备：", "Unable to connect to device: "],
   ["激活远程控制失败：", "Failed to activate remote control: "],
+  ["保存快捷键配置失败：", "Failed to save shortcut configuration: "],
 ];
 
 const BACKEND_EN_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
@@ -380,6 +419,14 @@ const BACKEND_EN_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^地址格式无效：(.*)$/, "Invalid address format: $1"],
   [/^地址缺少主机名或 IP：(.*)$/, "Address is missing a hostname or IP: $1"],
   [/^端口无效：(.*)$/, "Invalid port: $1"],
+  [/^快捷键不能为空$/, "Shortcut cannot be empty"],
+  [/^快捷键格式无效：(.*)$/, "Invalid shortcut format: $1"],
+  [/^快捷键至少需要一个修饰键.*$/, "Shortcut requires at least one modifier (Ctrl / Option / Shift / Command)"],
+  [/^切换热键与全局释放热键冲突：(.*)$/, "Toggle and release shortcuts conflict: $1"],
+  [/^快捷键与 macOS 系统快捷键冲突：(.*)$/, "Shortcut conflicts with a macOS system shortcut: $1"],
+  [/^切换热键 (.*?) 注册失败（可能被系统或其他应用占用）：(.*)$/, "Failed to register toggle hotkey $1 (may be used by another app): $2"],
+  [/^释放热键 (.*?) 注册失败（可能被系统或其他应用占用）：(.*)$/, "Failed to register release hotkey $1 (may be used by another app): $2"],
+  [/^保存快捷键配置失败：(.*)$/, "Failed to save shortcut configuration: $1"],
 ];
 
 const BACKEND_EN_EXACT_BY_LENGTH = Object.entries(BACKEND_EN_EXACT).sort(

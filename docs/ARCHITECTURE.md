@@ -9,11 +9,11 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 - macOS 端捕获全局键盘、鼠标、触控板滚动事件，在用户显式开启「远程控制」后通过加密连接发送给 Windows 端。
 - Windows 端可以作为普通桌面程序运行（便于开发测试），也可以作为 `LocalSystem` 的 Windows 服务运行；服务在系统启动后、用户登录前即开始监听，并通过会话内助手进程把输入注入当前活动桌面。
 - 只有双方确认过 6 位配对验证码的设备才会进入信任列表；未配对设备无法投递输入事件。
-- 剪贴板同步、多屏拼接、画面回传、移动端控制端不在 MVP 范围内，协议与模块边界已为其预留扩展位。
+- 纯文本剪贴板同步已实现（见 5.5）；多屏拼接、画面回传、移动端控制端不在 MVP 范围内，协议与模块边界已为其预留扩展位。
 
 ### 1.1 非目标与明确限制（先写在前面）
 
-1. **不是远程桌面**：MVP 不传输屏幕画面或剪贴板。
+1. **不是远程桌面**：MVP 不传输屏幕画面；剪贴板只同步纯文本（单帧上限 64 KiB），不同步图片或文件。
 2. **不是内核驱动方案**：Windows 端采用用户态 `SendInput`。`Ctrl+Alt+Delete`（SAS）无法用 `SendInput` 注入，需要签名驱动或系统专用接口，MVP 不支持。
 3. **安全桌面（Winlogon / UAC）注入的可靠性边界**见第 6 节：MVP 实现了「SYSTEM 服务 + 会话内 SYSTEM 助手 + 动态切换输入桌面」这条纯用户态路径，但它不属于微软公开承诺支持的接口组合，具体边界与未验证项以第 6 节为准。
 4. **键位映射**：字母、数字、常用符号使用 macOS 产生的 Unicode 文本注入；带 Ctrl/Alt/Meta 的快捷键按 ANSI 物理键位映射到 Windows 虚拟键。非 ANSI 布局、输入法组合、死键、触控板捏合/旋转手势不保证，属于后续扩展。
@@ -198,6 +198,7 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 | `0x08` | Control | JSON `{active}` | C→S |
 | `0x09` | Ping | JSON `{id, ts}` | C→S |
 | `0x0A` | Pong | JSON `{id, ts}` | S→C |
+| `0x0B` | Clipboard | 二进制 Clipboard（文本 + SHA-256 哈希） | 双向 |
 | `0x20` | Input | 二进制 InputEvent | C→S |
 | `0x30` | IPCRelease（仅本地命名管道） | 空 | 服务→助手 |
 
@@ -208,12 +209,12 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 ```
 offset size 字段
 0      1    version = 1
-1      1    kind: 1=KeyDown 2=KeyUp 3=MouseMove 4=MouseDown 5=MouseUp 6=Scroll
+1      1    kind: 1=KeyDown 2=KeyUp 3=MouseMove 4=MouseDown 5=MouseUp 6=Scroll 7=Zoom
 2      2    flags (uint16 LE): bit0=precise scroll (触控板连续滚动)
 4      2    code (uint16 LE): 键盘为 portable Key 枚举；鼠标按键 0=左 1=右 2=中 3=后退 4=前进
 6      2    mods (uint16 LE): bit0 Shift, bit1 Ctrl, bit2 Alt, bit3 Meta(Cmd), bit4 CapsLock, bit5 Fn, bit6 NumPad
 8      4    x (float32 LE): 鼠标相对 dx；Scroll 时为水平滚动（detents，可带小数）
-12     4    y (float32 LE): 鼠标相对 dy；Scroll 时为垂直滚动（detents，正值向上）
+12     4    y (float32 LE): 鼠标相对 dy；Scroll 时为垂直滚动（detents，正值向上）；Zoom 时为缩放增量（正值放大，限幅 ±0.5）
 16     8    seq (uint64 LE): 会话内严格递增，用于顺序与丢包/重放检测
 24     8    timestampUs (int64 LE): 发送端 Unix 微秒时间戳，用于延迟诊断
 32     1    textLen (0..32)
@@ -233,7 +234,15 @@ offset size 字段
 
 - 鼠标采用相对位移（事件 tap 的 `deltaX/deltaY`），激活远程模式时 `CGAssociateMouseAndMouseCursorPosition(false)` 把光标锁定，隐藏本机指针；Windows 端累加浮点位移并按整像素 `MOUSEEVENTF_MOVE` 注入。
 - 触控板连续滚动使用 point delta 换算为 detents（约 20 px = 1 detent，带 `precise` 标志）；普通滚轮用 line delta。Windows 端按 120 units/notch 累积注入 `MOUSEEVENTF_WHEEL/HWHEEL`。灵敏度可在后续做成设置项。
+- 触控板捏合缩放从 CGEvent 手势事件（type 29，subtype 8，私有字段 113 为缩放增量）捕获为 `KindZoom`；Windows 端按 0.125 增量 = 1 notch 累积后注入 `Ctrl + MOUSEEVENTF_WHEEL`（用户已按住 Ctrl 时不重复合成）。
 - 多屏坐标映射、跨屏边缘切换、绝对坐标定位属于扩展方向；MVP 用相对位移避免 DPI 与多显示器坐标换算。
+
+### 5.5 剪贴板同步
+
+- 帧类型 `Clipboard`（`0x0B`）双向传输纯文本。载荷格式：`version(1)=1 | SHA-256(text)(32) | textLen(4, LE) | UTF-8 text`；文本上限 `protocol.MaxClipboardTextSize = MaxFrameSize - 37` 字节，保证编码后的单帧不超过 64 KiB。解码校验版本、长度、UTF-8 合法性与哈希。
+- 会话建立后，两端各自轮询本地剪贴板（默认 400ms）并比对内容 SHA-256：本地变化发送 `Clipboard` 帧；收到远端文本后写入本地剪贴板并记录同一哈希，下一轮轮询不会把刚写入的文本再发回去，双向去重避免回环。空文本（清空剪贴板或非文本内容）不同步；会话启动时以当前剪贴板内容作为基线，不主动推送旧内容。
+- macOS 端通过 cgo 调用 `NSPasteboard`（`internal/clipboard`）；Windows 交互模式直接使用 `OpenClipboard`/`GetClipboardData`/`SetClipboardData`（`CF_UNICODETEXT`），服务模式由会话内助手读写剪贴板并通过命名管道与服务转发，避免 Session 0 无法访问交互桌面剪贴板的问题。
+- 剪贴板文本不写日志；发送失败或超出大小限制只记录错误/告警，不影响键鼠注入与心跳。
 
 ## 6. Winlogon 安全桌面注入：可行性与限制的诚实评估
 
@@ -273,7 +282,7 @@ offset size 字段
 
 | 方向 | 接入点 |
 |---|---|
-| 剪贴板同步 | 新增帧类型 `Clipboard`；macOS 监听 NSPasteboard，Windows 在活动会话用 OpenClipboard/SetClipboardData。需双向去重与大小限制。 |
+| 剪贴板同步 | 纯文本同步已实现（`FrameClipboard`，见 5.5）；图片/文件等富剪贴板格式可在同一帧类型下增加 MIME 类型扩展。 |
 | 多屏坐标映射 / 跨屏边缘切换 | 在 `Control` 中增加绝对坐标与屏幕拓扑（`DisplayTopology` 消息）；发送端用 `CGGetActiveDisplayList`，接收端用 `EnumDisplayMonitors`；改为绝对坐标 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`。 |
 | 屏幕画面回传 | 独立模块（采集、编码、传输），可评估 RustDesk 的独立组件或 WebRTC；注意 AGPL 边界。 |
 | 热键自定义 | 将热键从固定的 Ctrl+Option+Space 改为配置（键码 + 修饰键），Windows 端可选全局键释放。 |

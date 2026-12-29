@@ -3,6 +3,7 @@
 package capture
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -95,6 +96,12 @@ func TestPrintableText(t *testing.T) {
 	if got := printableText(units); got != "aB你" {
 		t.Fatalf("printableText = %q", got)
 	}
+	// macOS function-key private-use sentinels (arrows, F-keys, navigation)
+	// are dropped so the key falls through to the virtual-key path.
+	funcKeys := []uint16{0xF700, 0xF704, 0xF728, 'x'}
+	if got := printableText(funcKeys); got != "x" {
+		t.Fatalf("function-key text = %q, want %q", got, "x")
+	}
 	// Surrogate pair for U+1F600 (😀) survives.
 	emoji := []uint16{0xD83D, 0xDE00}
 	if got := printableText(emoji); got != "😀" {
@@ -117,6 +124,49 @@ func TestPrintableText(t *testing.T) {
 	}
 }
 
+func TestFlagsChangedCapsLockEmitsTap(t *testing.T) {
+	// macOS reports CapsLock as a toggled flag: both turning on and turning
+	// off are physical presses, so each emits a complete down/up tap.
+	for _, tc := range []struct {
+		name    string
+		nowDown bool
+		wasDown bool
+		mods    protocol.Mods
+	}{
+		{"caps on", true, false, protocol.ModCapsLock},
+		{"caps off", false, true, 0},
+	} {
+		evs := flagsChangedEvents(protocol.KeyCapsLock, tc.nowDown, tc.wasDown, tc.mods, 42)
+		if len(evs) != 2 {
+			t.Fatalf("%s: events = %d, want 2", tc.name, len(evs))
+		}
+		if evs[0].Kind != protocol.KindKeyDown || evs[1].Kind != protocol.KindKeyUp {
+			t.Fatalf("%s: kinds = %v, %v; want key down/up", tc.name, evs[0].Kind, evs[1].Kind)
+		}
+		for _, ev := range evs {
+			if protocol.Key(ev.Code) != protocol.KeyCapsLock || ev.TimestampUs != 42 {
+				t.Fatalf("%s: unexpected event %+v", tc.name, ev)
+			}
+		}
+	}
+	if evs := flagsChangedEvents(protocol.KeyCapsLock, true, true, protocol.ModCapsLock, 1); len(evs) != 0 {
+		t.Fatalf("unchanged CapsLock flag emitted %v", evs)
+	}
+
+	// Ordinary modifiers still follow hold/release state.
+	evs := flagsChangedEvents(protocol.KeyLeftShift, true, false, protocol.ModShift, 7)
+	if len(evs) != 1 || evs[0].Kind != protocol.KindKeyDown || evs[0].Code != uint16(protocol.KeyLeftShift) {
+		t.Fatalf("shift down = %+v", evs)
+	}
+	evs = flagsChangedEvents(protocol.KeyLeftShift, false, true, 0, 8)
+	if len(evs) != 1 || evs[0].Kind != protocol.KindKeyUp || evs[0].Code != uint16(protocol.KeyLeftShift) {
+		t.Fatalf("shift up = %+v", evs)
+	}
+	if evs := flagsChangedEvents(protocol.KeyUnknown, true, false, 0, 9); len(evs) != 0 {
+		t.Fatalf("unknown modifier emitted %v", evs)
+	}
+}
+
 func TestEventTapErrorMentionsMissingPermissions(t *testing.T) {
 	err := eventTapError(Permissions{})
 	if err == nil || !strings.Contains(err.Error(), "Accessibility") || !strings.Contains(err.Error(), "Input Monitoring") {
@@ -124,5 +174,38 @@ func TestEventTapErrorMentionsMissingPermissions(t *testing.T) {
 	}
 	if !strings.Contains(eventTapError(Permissions{Accessibility: true, ListenEvents: true}).Error(), "CGEventTapCreate") {
 		t.Fatal("generic tap failure message expected")
+	}
+}
+
+func TestZoomEventConversion(t *testing.T) {
+	ev, ok := zoomEvent(cgGestureHIDZoom, 0.125, protocol.ModShift, 42)
+	if !ok {
+		t.Fatal("zoom gesture should produce an event")
+	}
+	if ev.Kind != protocol.KindZoom || ev.Y != 0.125 || ev.Mods != protocol.ModShift || ev.TimestampUs != 42 {
+		t.Fatalf("zoom event = %+v", ev)
+	}
+	ev, ok = zoomEvent(cgGestureHIDZoom, -0.05, 0, 43)
+	if !ok || ev.Y != -0.05 {
+		t.Fatalf("zoom out event = %+v, %v", ev, ok)
+	}
+	// Deltas are clamped to MaxZoomDelta in both directions.
+	ev, ok = zoomEvent(cgGestureHIDZoom, 9.0, 0, 44)
+	if !ok || ev.Y != protocol.MaxZoomDelta {
+		t.Fatalf("clamped zoom in = %+v, %v", ev, ok)
+	}
+	ev, ok = zoomEvent(cgGestureHIDZoom, -9.0, 0, 45)
+	if !ok || ev.Y != -protocol.MaxZoomDelta {
+		t.Fatalf("clamped zoom out = %+v, %v", ev, ok)
+	}
+	// Rotate gestures (subtype 5) and empty or NaN deltas are ignored.
+	if _, ok := zoomEvent(5, 0.2, 0, 46); ok {
+		t.Fatal("rotate gesture should be ignored")
+	}
+	if _, ok := zoomEvent(cgGestureHIDZoom, 0, 0, 47); ok {
+		t.Fatal("zero delta should be ignored")
+	}
+	if _, ok := zoomEvent(cgGestureHIDZoom, math.NaN(), 0, 48); ok {
+		t.Fatal("NaN delta should be ignored")
 	}
 }

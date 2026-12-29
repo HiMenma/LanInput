@@ -8,7 +8,7 @@ A cross-platform LAN input control tool. It captures keyboard, mouse, and trackp
 - macOS sender: MyGo desktop app (Go + system WebView + generated TypeScript client), located in the repository root and `src/`
 - Windows receiver: pure-Go single binary `cmd/lan-input-service` (service, session helper, admin CLI, foreground interactive mode)
 
-> Scope up front: this tool does not transmit screen video or the clipboard, does not support `Ctrl+Alt+Delete` (SAS), and cannot guarantee input injection into the Winlogon/UAC secure desktop on every Windows version or hardened security policy. See section 6 of the architecture document.
+> Scope up front: this tool does not transmit screen video (clipboard sync covers plain text only), does not support `Ctrl+Alt+Delete` (SAS), and cannot guarantee input injection into the Winlogon/UAC secure desktop on every Windows version or hardened security policy. See section 6 of the architecture document.
 
 ## Screenshots
 
@@ -25,6 +25,7 @@ A cross-platform LAN input control tool. It captures keyboard, mouse, and trackp
 | Path | Description |
 |---|---|
 | `docs/ARCHITECTURE.md` | Technical research, license selection table, GPL/AGPL boundaries, protocol, security design, and Winlogon feasibility assessment |
+| `docs/E2E-VERIFICATION.md` | Real-device Mac↔Windows verification checklist (pairing, heartbeat/reconnect, input injection, service/interactive switching) |
 | `docs/screenshots/` | UI screenshots (`dashboard.jpg`, `pairing.jpg`) |
 | `main.go`, `controller.go` | macOS MyGo app entry point (tray menu and global hotkeys) and the `LanInput` controller bound to the frontend (`//go:build darwin`) |
 | `main_other.go` | Placeholder entry point for non-macOS platforms so `go build ./...` compiles everywhere |
@@ -150,9 +151,9 @@ tccutil reset ListenEvent app.laninput.sender.dev
 ### Usage Notes
 
 - **Close window**: hides to the menu bar tray without quitting; choose **Quit LanInput** from the tray menu to exit completely and release capture.
-- **Global hotkeys**: `Ctrl+Option+Space` toggles remote control; `Ctrl+Option+Esc` releases immediately during control (also detected inside the captured event stream). Tray and UI share the same state.
+- **Global hotkeys**: by default `Ctrl+Option+Space` toggles remote control and `Ctrl+Option+Esc` releases immediately during control (also detected inside the captured event stream). Both are customizable in the console's shortcut bar (**Customize**), and the global release hotkey can be disabled. Configured hotkeys are persisted in `<dataDir>/shortcuts.json` and re-registered immediately (with rollback on conflict). Tray and UI share the same state.
 - **Device list**: combines mDNS discovery, manual addresses, and the trust list. Trusted devices remain listed when offline; unpaired devices show **Pair**; connected devices show **Disconnect**; **Remove** on a trusted device requires a second click within 3.2 seconds and also disconnects and deletes the trust entry.
-- **Key mapping**: printable characters are injected as Unicode text (`KEYEVENTF_UNICODE`); both `Command` and `Control` map to Windows `Ctrl` (with modifier refcounting), `Option` maps to `Alt`, and `Shift` maps to `Shift`. Non-ANSI layouts, IME composition, dead keys, and pinch/rotate gestures are not guaranteed.
+- **Key mapping**: printable characters are injected as Unicode text (`KEYEVENTF_UNICODE`); both `Command` and `Control` map to Windows `Ctrl` (with modifier refcounting), `Option` maps to `Alt`, and `Shift` maps to `Shift`. Non-ANSI layouts, IME composition, dead keys, and rotate gestures are not guaranteed; trackpad pinch zoom is forwarded as Ctrl+wheel.
 - **Reconnection**: after a session drops, reconnect with capped backoff at 0.5s, 1s, 2s, 4s, 5s; a successful reconnect does not automatically resume remote control — click Start again to avoid accidentally taking over.
 - **Fatal errors**: if the peer fingerprint mismatches or returns `untrusted device`, reconnection stops and an error is shown; remove the device and pair again.
 
@@ -282,7 +283,7 @@ The service starts the TLS listener, registers mDNS `_laninput._tcp.local.`, and
 | `acceptOnStart` | `true` | When `false`, the service starts with injection paused until `ctl resume` |
 | `deviceName` | empty (hostname) | Device name shown in mDNS and the client UI |
 
-`config.json` also has a `heartbeatMs` field: the current version only validates its range (500..30000) and does not use it in session heartbeats. Sender heartbeat is fixed at 2 seconds and receiver read timeout at 12 seconds; the field is reserved for a future version.
+`config.json` also has a `heartbeatMs` field (default `2000`, range 500..30000): it sets the session heartbeat interval the receiver sends to the sender in `SessionAccept`, and the sender sends Ping at that interval. The sender's read timeout is `max(8s, 3× interval)` and the receiver's read timeout is `max(12s, 3× interval)`, so intervals above 4 seconds keep working.
 
 ## Security Model
 
@@ -369,10 +370,10 @@ Note: these tests do not invoke real macOS CGEventTap or Windows `SendInput`, an
 
 ## Possible Extensions
 
-- Clipboard sync (new frame type + macOS NSPasteboard / Windows OpenClipboard, with size limits and bidirectional deduplication)
+- Rich clipboard sync (images/files; plain-text clipboard sync is implemented)
 - Multi-monitor coordinate mapping and edge switching (sender `CGGetActiveDisplayList`, receiver `EnumDisplayMonitors`, absolute coordinates `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`)
 - Screen streaming (separate module; evaluate permissively licensed components such as WebRTC and avoid AGPL contamination)
-- Customizable hotkeys and an optional global release key (currently fixed to `Ctrl+Option+Space` and `Ctrl+Option+Esc`)
+- Conflict detection for hotkeys with non-system third-party global shortcuts (currently detected at OS registration time)
 - Mobile controller (reuse `internal/sender` protocol, pairing, and trust model with touch pointer and soft keyboard text)
 - Admin-free pairing UX (a desktop tray companion that views and approves pending pairing requests over an ACL-protected local interface)
 - Driver-level secure desktop support (evaluate Interception's commercial license or a custom signed HID/filter driver behind the `wininject` interface)

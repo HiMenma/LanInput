@@ -8,7 +8,7 @@
 - macOS 端：MyGo 桌面应用（Go + 系统 WebView + 自动生成的 TypeScript 客户端），目录为仓库根目录和 `src/`
 - Windows 端：纯 Go 单二进制 `cmd/lan-input-service`（服务、会话助手、管理 CLI、前台交互模式）
 
-> 范围限制先说清楚：本项目不传屏幕画面和剪贴板，不支持 `Ctrl+Alt+Delete`（SAS），也无法保证在所有 Windows 版本或强化安全策略下都能向 Winlogon/UAC 安全桌面注入。详见架构文档第 6 节。
+> 范围限制先说清楚：本项目不传屏幕画面（剪贴板仅同步纯文本），不支持 `Ctrl+Alt+Delete`（SAS），也无法保证在所有 Windows 版本或强化安全策略下都能向 Winlogon/UAC 安全桌面注入。详见架构文档第 6 节。
 
 ## 界面截图
 
@@ -25,6 +25,7 @@
 | 路径 | 说明 |
 |---|---|
 | `docs/ARCHITECTURE.md` | 技术调研、许可证选型表、GPL/AGPL 边界、协议、安全设计与 Winlogon 可行性评估 |
+| `docs/E2E-VERIFICATION.md` | 真机 Mac↔Windows 验证清单（配对、心跳重连、输入注入、服务/交互模式切换） |
 | `docs/screenshots/` | 界面截图（`dashboard.jpg`、`pairing.jpg`） |
 | `main.go`、`controller.go` | macOS MyGo 应用入口（含托盘菜单与全局热键）和绑定给前端的 `LanInput` 控制器（`//go:build darwin`） |
 | `main_other.go` | 非 macOS 平台的占位入口，仅保证 `go build ./...` 可跨平台编译 |
@@ -150,9 +151,9 @@ tccutil reset ListenEvent app.laninput.sender.dev
 ### 使用说明
 
 - **关闭窗口**：隐藏到菜单栏托盘，不退出应用；从托盘菜单选择「退出 LanInput」彻底退出并释放捕获。
-- **全局热键**：`Ctrl+Option+Space` 切换远程控制；`Ctrl+Option+Esc` 在控制中紧急释放（也可在捕获事件流中识别并释放）。托盘与界面共用同一状态。
+- **全局热键**：默认 `Ctrl+Option+Space` 切换远程控制，`Ctrl+Option+Esc` 在控制中紧急释放（也可在捕获事件流中识别并释放）。可在控制台快捷键栏点击「自定义」修改切换键与可选的全局释放键（释放键留空则禁用）；配置持久化在 `<数据目录>/shortcuts.json`，保存后立即重新注册，冲突时自动回滚。托盘与界面共用同一状态。
 - **设备名册**：合并 mDNS 发现、手动地址和信任列表。已信任设备离线时仍保留；未配对设备显示「配对」；已连接设备显示「断开」；「移除」对已信任设备需要二次确认（3.2 秒内再点一次）并同时断开连接、删除信任。
-- **键位映射**：可打印字符通过 Unicode 文本注入（`KEYEVENTF_UNICODE`）；`Command` 与 `Control` 都映射为 Windows `Ctrl`（修饰键引用计数），`Option` 映射 `Alt`，`Shift` 映射 `Shift`；非 ANSI 布局、输入法组合、死键、捏合/旋转手势不保证。
+- **键位映射**：可打印字符通过 Unicode 文本注入（`KEYEVENTF_UNICODE`）；`Command` 与 `Control` 都映射为 Windows `Ctrl`（修饰键引用计数），`Option` 映射 `Alt`，`Shift` 映射 `Shift`；非 ANSI 布局、输入法组合、死键、旋转手势不保证；触控板捏合缩放会映射为 Ctrl+滚轮。
 - **断线重连**：会话中断后按 0.5s、1s、2s、4s、5s 封顶退避重连；重连成功不会自动恢复远程控制，需要再次点击开始，避免意外接管。
 - **致命错误**：对端指纹不匹配或返回 `untrusted device` 时停止重连并显示错误，需要移除后重新配对。
 
@@ -282,7 +283,7 @@ cd "C:\Program Files\LanInput"
 | `acceptOnStart` | `true` | `false` 时服务启动后处于暂停注入状态，直到执行 `ctl resume` |
 | `deviceName` | 空（取主机名） | mDNS 与客户端显示的设备名 |
 
-`config.json` 中另有 `heartbeatMs` 字段：当前版本仅校验范围（500..30000），未参与会话心跳逻辑，发送端心跳固定为 2 秒、接收端读超时为 12 秒，保留给后续版本。
+`config.json` 中另有 `heartbeatMs` 字段（默认 `2000`，范围 500..30000）：决定接收端在 `SessionAccept` 中下发给发送端的会话心跳间隔，发送端按该间隔发送 Ping；发送端读超时为 `max(8 秒, 3× 心跳间隔)`，接收端读超时为 `max(12 秒, 3× 心跳间隔)`，因此心跳间隔调到 4 秒以上仍可正常工作。
 
 ## 安全机制
 
@@ -369,10 +370,10 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
 
 ## 后续可扩展方向
 
-- 剪贴板同步（新增帧类型 + macOS NSPasteboard / Windows OpenClipboard，带大小限制与双向去重）
+- 富剪贴板同步（图片/文件；纯文本剪贴板同步已实现）
 - 多屏坐标映射与跨屏边缘切换（发送端 `CGGetActiveDisplayList`、接收端 `EnumDisplayMonitors`，切换到绝对坐标 `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`）
 - 屏幕画面回传（独立模块，评估 WebRTC 等宽松许可组件，注意规避 AGPL 传染）
-- 热键自定义与可选的全局释放键（当前固定 `Ctrl+Option+Space` 与 `Ctrl+Option+Esc`）
+- 更细粒度的第三方热键冲突预检（当前在系统注册阶段检测并回滚）
 - 移动端控制端（复用 `internal/sender` 协议、配对和信任模型，提供触屏指针与软键盘文本）
 - 免管理员配对体验（桌面托盘伴侣进程通过受 ACL 保护的本地接口查看并批准待配对请求）
 - 驱动级安全桌面支持（评估 Interception 的商业授权或自研签名 HID/过滤驱动，封装在 `wininject` 接口后）

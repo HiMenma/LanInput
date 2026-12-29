@@ -64,6 +64,7 @@ func TestInputEventRoundTrip(t *testing.T) {
 		{Kind: KindMouseDown, Code: ButtonLeft, Seq: 10},
 		{Kind: KindMouseUp, Code: ButtonForward, Seq: 11},
 		{Kind: KindScroll, Flags: FlagPreciseScroll, X: -0.5, Y: 2.75, Seq: 12},
+		{Kind: KindZoom, Y: 0.125, Seq: 14},
 		{Kind: KindKeyDown, Code: uint16(KeyUnknown), Text: "你a", Seq: 13},
 	}
 	for i, want := range cases {
@@ -135,8 +136,16 @@ func TestInputEventRejectsInvalid(t *testing.T) {
 	if _, err := (InputEvent{Kind: KindScroll, Text: "x"}).Encode(); err == nil {
 		t.Fatal("scroll with text should fail")
 	}
+	if _, err := (InputEvent{Kind: KindZoom, Text: "x"}).Encode(); err == nil {
+		t.Fatal("zoom with text should fail")
+	}
 	if _, err := (InputEvent{Kind: KindKeyDown, Text: strings.Repeat("a", MaxTextBytes+1)}).Encode(); err == nil {
 		t.Fatal("text over limit should fail")
+	}
+	for _, text := range []string{"\u0085", "\uF700", "\uF8FF"} {
+		if _, err := (InputEvent{Kind: KindKeyDown, Text: text}).Encode(); err == nil {
+			t.Fatalf("non-printable text %q should fail", text)
+		}
 	}
 	badUTF8 := InputEvent{Kind: KindKeyDown, Text: string([]byte{0xff, 0xfe})}
 	if _, err := badUTF8.Encode(); err == nil {
@@ -145,5 +154,24 @@ func TestInputEventRejectsInvalid(t *testing.T) {
 	badFlags := InputEvent{Kind: KindMouseMove, Flags: 1 << 9}
 	if _, err := badFlags.Encode(); err == nil {
 		t.Fatal("unknown flags should fail")
+	}
+}
+
+func TestClampZoomDelta(t *testing.T) {
+	cases := []struct {
+		in, want float32
+	}{
+		{0.1, 0.1},
+		{-0.25, -0.25},
+		{MaxZoomDelta, MaxZoomDelta},
+		{-MaxZoomDelta, -MaxZoomDelta},
+		{2, MaxZoomDelta},
+		{-2, -MaxZoomDelta},
+		{float32(math.NaN()), 0},
+	}
+	for _, tc := range cases {
+		if got := ClampZoomDelta(tc.in); got != tc.want {
+			t.Errorf("ClampZoomDelta(%v) = %v, want %v", tc.in, got, tc.want)
+		}
 	}
 }

@@ -78,7 +78,10 @@ export interface PermissionsStatus {
   captureError: string;
 }
 
-/** ShortcutInfo lists the shortcuts the app listens for. */
+/**
+ * ShortcutInfo lists the hotkeys currently configured on the controller.
+ * Release is "" when the global release shortcut is disabled.
+ */
 export interface ShortcutInfo {
   toggle: string;
   release: string;
@@ -107,6 +110,8 @@ export const Controller = {
   disconnect: bind<[], void>("Controller.Disconnect", () => []),
   /** ForgetDevice removes a device's trust, manual address or cached mDNS entry. */
   forgetDevice: bind<[string], void>("Controller.ForgetDevice", (key: string) => [key]),
+  /** GetShortcuts returns the current hotkey configuration. */
+  getShortcuts: bind<[], ShortcutInfo>("Controller.GetShortcuts", () => []),
   /** GetState returns the current snapshot. */
   getState: bind<[], AppState>("Controller.GetState", () => []),
   /**
@@ -140,6 +145,11 @@ export const Controller = {
   stopControl: bind<[], void>("Controller.StopControl", () => []),
   /** ToggleControl starts control when connected or stops it when active. */
   toggleControl: bind<[], void>("Controller.ToggleControl", () => []),
+  /**
+   * UpdateShortcuts validates, registers and persists the toggle hotkey and the
+   * optional global release hotkey (empty string disables it).
+   */
+  updateShortcuts: bind<[string, string], void>("Controller.UpdateShortcuts", (toggle: string, release: string) => [toggle, release]),
 } as const;
 
 // ---- Events ----

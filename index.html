@@ -180,8 +180,9 @@
           </div>
 
           <div class="shortcut-bar">
-            <span><kbd>Ctrl</kbd><kbd>Option</kbd><kbd>Space</kbd> <span data-i18n="shortcut.toggle">切换远程控制</span></span>
-            <span><kbd>Ctrl</kbd><kbd>Option</kbd><kbd>Esc</kbd> <span data-i18n="shortcut.release">紧急释放</span></span>
+            <span id="shortcut-toggle-display"><kbd>Ctrl</kbd><kbd>Option</kbd><kbd>Space</kbd> <span data-i18n="shortcut.toggle">切换远程控制</span></span>
+            <span id="shortcut-release-display"><kbd>Ctrl</kbd><kbd>Option</kbd><kbd>Esc</kbd> <span data-i18n="shortcut.release">紧急释放</span></span>
+            <button class="link-button" id="shortcut-settings-open" type="button" data-i18n="shortcut.customize">自定义</button>
           </div>
 
           <section class="log-panel" aria-labelledby="log-title">
@@ -222,6 +223,38 @@
           <button class="btn btn-primary" id="pair-approve" type="button" data-i18n="pair.approve">一致，确认配对</button>
         </div>
         <button class="link-button ticket-cancel" id="pair-cancel" type="button" data-i18n="pair.cancel">取消本次配对</button>
+      </div>
+    </div>
+
+    <div class="modal-backdrop" id="shortcut-modal" hidden>
+      <div class="pairing-ticket shortcut-ticket" role="dialog" aria-modal="true" aria-labelledby="shortcut-modal-title" tabindex="-1">
+        <div class="ticket-head">
+          <span class="micro-label" data-i18n="shortcut.settingsSection">HOTKEYS / 热键设置</span>
+          <span class="ticket-step mono">HOTKEYS</span>
+        </div>
+        <h2 id="shortcut-modal-title" data-i18n="shortcut.settingsTitle">自定义快捷键</h2>
+        <p class="shortcut-hint" data-i18n="shortcut.settingsDesc">点击输入框后按下新的组合键（需包含 Ctrl、Option、Shift 或 Command）。释放热键可留空以禁用。</p>
+
+        <label class="shortcut-field">
+          <span class="micro-label" data-i18n="shortcut.toggleLabel">切换远程控制</span>
+          <input class="shortcut-input" id="shortcut-toggle-input" type="text" readonly autocomplete="off" spellcheck="false" />
+        </label>
+
+        <label class="shortcut-field">
+          <span class="micro-label" data-i18n="shortcut.releaseLabel">全局释放热键（可选）</span>
+          <div class="shortcut-release-row">
+            <input class="shortcut-input" id="shortcut-release-input" type="text" readonly autocomplete="off" spellcheck="false" />
+            <button class="btn btn-outline btn-small" id="shortcut-release-clear" type="button" data-i18n="shortcut.clearRelease">禁用</button>
+          </div>
+        </label>
+
+        <p class="shortcut-error" id="shortcut-error" hidden></p>
+
+        <div class="ticket-actions shortcut-actions">
+          <button class="btn btn-quiet" id="shortcut-reset" type="button" data-i18n="shortcut.resetDefaults">恢复默认</button>
+          <button class="btn btn-quiet" id="shortcut-cancel" type="button" data-i18n="pair.cancelModal">取消</button>
+          <button class="btn btn-primary" id="shortcut-save" type="button" data-i18n="common.save">保存</button>
+        </div>
       </div>
     </div>
 

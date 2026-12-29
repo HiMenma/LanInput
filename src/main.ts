@@ -6,6 +6,12 @@ import {
   type PermissionsStatus,
 } from "./mygo";
 import {
+  acceleratorFromEvent,
+  acceleratorLabel,
+  hasModifier,
+  keyCapLabel,
+} from "./shortcuts";
+import {
   applyDocumentI18n,
   localizeBackend,
   localizeDeviceName,
@@ -58,6 +64,17 @@ const dom = {
   signalLabel: byId<HTMLElement>("signal-label"),
   primaryControl: byId<HTMLButtonElement>("primary-control"),
   controlHint: byId<HTMLElement>("control-hint"),
+  shortcutToggleDisplay: byId<HTMLElement>("shortcut-toggle-display"),
+  shortcutReleaseDisplay: byId<HTMLElement>("shortcut-release-display"),
+  shortcutSettingsOpen: byId<HTMLButtonElement>("shortcut-settings-open"),
+  shortcutModal: byId<HTMLElement>("shortcut-modal"),
+  shortcutToggleInput: byId<HTMLInputElement>("shortcut-toggle-input"),
+  shortcutReleaseInput: byId<HTMLInputElement>("shortcut-release-input"),
+  shortcutReleaseClear: byId<HTMLButtonElement>("shortcut-release-clear"),
+  shortcutError: byId<HTMLElement>("shortcut-error"),
+  shortcutReset: byId<HTMLButtonElement>("shortcut-reset"),
+  shortcutCancel: byId<HTMLButtonElement>("shortcut-cancel"),
+  shortcutSave: byId<HTMLButtonElement>("shortcut-save"),
   metricLatency: byId<HTMLElement>("metric-latency"),
   metricEvents: byId<HTMLElement>("metric-events"),
   metricDropped: byId<HTMLElement>("metric-dropped"),
@@ -193,6 +210,11 @@ function applyLanguage(): void {
   lastLogsKey = "";
   lastStampKey = "";
   lastCodeKey = "__init__";
+  lastShortcutBarKey = "";
+  if (shortcutModalOpen) {
+    syncShortcutInputs();
+    updateShortcutError("");
+  }
   if (toastTimer !== undefined) {
     window.clearTimeout(toastTimer);
     toastTimer = undefined;
@@ -215,6 +237,15 @@ let confirmForgetKey: string | null = null;
 let confirmTimer: number | undefined;
 let toastTimer: number | undefined;
 let lastStampKey = "";
+let lastShortcutBarKey = "";
+let shortcutModalOpen = false;
+let shortcutLastFocus: HTMLElement | null = null;
+let editingToggle = "";
+let editingRelease = "";
+let shortcutSaving = false;
+
+const DEFAULT_SHORTCUT_TOGGLE = "Ctrl+Alt+Space";
+const DEFAULT_SHORTCUT_RELEASE = "Ctrl+Alt+Escape";
 
 function makeEl<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -357,6 +388,7 @@ function render(): void {
   const eff = effectiveDevice(s);
   renderDevices(s, eff);
   renderConsole(s, eff);
+  renderShortcutBar(s);
   renderLogs(s);
   renderPairing(s);
   dom.footerDataDir.textContent = s.dataDir;
@@ -788,12 +820,17 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
   dom.metricDropped.textContent = formatCount(conn.eventsDropped);
   dom.metricSession.textContent = conn.sessionId || "--";
 
+  const toggleLabel = acceleratorLabel(s.shortcuts.toggle) || s.shortcuts.toggle;
+  const releaseLabel = s.shortcuts.release
+    ? acceleratorLabel(s.shortcuts.release) || s.shortcuts.release
+    : toggleLabel;
+
   if (cs === "controlling") {
     setControlButton(
       t("control.stop"),
       "btn-stop",
       false,
-      t("control.hint.capturing"),
+      t("control.hint.capturing", { release: releaseLabel }),
       true,
       () => {
         void run(() => Controller.stopControl());
@@ -809,7 +846,7 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
         t("control.start"),
         "btn-primary",
         false,
-        t("control.hint.connectedReady", { target: targetName }),
+        t("control.hint.connectedReady", { target: targetName, toggle: toggleLabel }),
         false,
         () => {
           void run(() => Controller.startControl());
@@ -907,6 +944,149 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
         void run(() => Controller.pairDevice(eff.key));
       },
     );
+  }
+}
+
+function renderKbdSpan(
+  container: HTMLElement,
+  accel: string,
+  labelKey: MessageKey,
+  emptyKey?: MessageKey,
+): void {
+  container.replaceChildren();
+  if (!accel && emptyKey) {
+    container.append(makeEl("span", "shortcut-disabled", t(emptyKey)));
+    return;
+  }
+  for (const token of accel.split("+")) {
+    if (!token) continue;
+    container.append(makeEl("kbd", undefined, keyCapLabel(token)));
+  }
+  container.append(makeEl("span", undefined, t(labelKey)));
+}
+
+function renderShortcutBar(s: AppState): void {
+  const sig = `${s.shortcuts.toggle}|${s.shortcuts.release}`;
+  if (sig === lastShortcutBarKey) return;
+  lastShortcutBarKey = sig;
+  renderKbdSpan(dom.shortcutToggleDisplay, s.shortcuts.toggle, "shortcut.toggle");
+  renderKbdSpan(
+    dom.shortcutReleaseDisplay,
+    s.shortcuts.release,
+    "shortcut.release",
+    "shortcut.disabled",
+  );
+}
+
+function syncShortcutInputs(): void {
+  dom.shortcutToggleInput.value = editingToggle;
+  dom.shortcutReleaseInput.value = editingRelease;
+  dom.shortcutReleaseInput.placeholder = t("shortcut.disabled");
+  dom.shortcutSave.disabled = shortcutSaving;
+}
+
+function updateShortcutError(message: string): void {
+  dom.shortcutError.hidden = !message;
+  dom.shortcutError.textContent = message;
+}
+
+function captureInto(target: "toggle" | "release", ev: KeyboardEvent): void {
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (ev.key === "Escape" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+    closeShortcutModal();
+    return;
+  }
+  if (
+    target === "release" &&
+    (ev.key === "Backspace" || ev.key === "Delete") &&
+    !ev.ctrlKey &&
+    !ev.metaKey &&
+    !ev.altKey
+  ) {
+    editingRelease = "";
+    syncShortcutInputs();
+    updateShortcutError("");
+    return;
+  }
+  const accel = acceleratorFromEvent(ev);
+  if (!accel) return;
+  if (target === "toggle") {
+    editingToggle = accel;
+  } else {
+    editingRelease = accel;
+  }
+  syncShortcutInputs();
+  updateShortcutError("");
+}
+
+function openShortcutModal(): void {
+  if (shortcutModalOpen || !state) return;
+  shortcutModalOpen = true;
+  shortcutLastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  editingToggle = state.shortcuts.toggle;
+  editingRelease = state.shortcuts.release;
+  syncShortcutInputs();
+  updateShortcutError("");
+  dom.shortcutModal.hidden = false;
+  dom.shortcutToggleInput.focus();
+}
+
+function closeShortcutModal(): void {
+  shortcutModalOpen = false;
+  dom.shortcutModal.hidden = true;
+  const target = shortcutLastFocus;
+  shortcutLastFocus = null;
+  if (target && document.contains(target)) {
+    target.focus({ preventScroll: true });
+  } else {
+    dom.shortcutSettingsOpen.focus({ preventScroll: true });
+  }
+}
+
+function validateEditingShortcuts(): string | null {
+  if (!editingToggle) return t("shortcut.errEmptyToggle");
+  if (!hasModifier(editingToggle)) return t("shortcut.errModifier");
+  if (editingRelease) {
+    if (!hasModifier(editingRelease)) return t("shortcut.errModifier");
+    if (editingRelease === editingToggle) return t("shortcut.errConflict");
+  }
+  return null;
+}
+
+async function saveShortcuts(): Promise<void> {
+  if (shortcutSaving) return;
+  const err = validateEditingShortcuts();
+  if (err) {
+    updateShortcutError(err);
+    return;
+  }
+  shortcutSaving = true;
+  syncShortcutInputs();
+  updateShortcutError("");
+  let failureMessage = "";
+  try {
+    await Controller.updateShortcuts(editingToggle, editingRelease);
+    if (state) {
+      state = {
+        ...state,
+        shortcuts: { toggle: editingToggle, release: editingRelease },
+      };
+    }
+  } catch (err) {
+    failureMessage = errorText(err);
+  }
+  shortcutSaving = false;
+  if (!failureMessage) {
+    closeShortcutModal();
+    showToast(t("shortcut.saved"));
+    if (state) {
+      renderShortcutBar(state);
+      renderConsole(state, effectiveDevice(state));
+    }
+  } else {
+    syncShortcutInputs();
+    updateShortcutError(failureMessage);
   }
 }
 
@@ -1191,6 +1371,52 @@ function bindStaticEvents(): void {
     } else if (activeEl === last || activeEl === dom.pairingTicket) {
       ev.preventDefault();
       first.focus();
+    }
+  });
+
+  dom.shortcutSettingsOpen.addEventListener("click", openShortcutModal);
+  dom.shortcutToggleInput.addEventListener("keydown", (ev) => {
+    captureInto("toggle", ev);
+  });
+  dom.shortcutReleaseInput.addEventListener("keydown", (ev) => {
+    captureInto("release", ev);
+  });
+  dom.shortcutReleaseClear.addEventListener("click", () => {
+    editingRelease = "";
+    syncShortcutInputs();
+    updateShortcutError("");
+  });
+  dom.shortcutReset.addEventListener("click", () => {
+    editingToggle = DEFAULT_SHORTCUT_TOGGLE;
+    editingRelease = DEFAULT_SHORTCUT_RELEASE;
+    syncShortcutInputs();
+    updateShortcutError("");
+  });
+  dom.shortcutCancel.addEventListener("click", closeShortcutModal);
+  dom.shortcutSave.addEventListener("click", () => {
+    void saveShortcuts();
+  });
+  dom.shortcutModal.addEventListener("click", (ev) => {
+    if (ev.target === dom.shortcutModal) closeShortcutModal();
+  });
+  dom.shortcutModal.addEventListener("keydown", (ev) => {
+    if (!shortcutModalOpen) return;
+    if (ev.key === "Tab") {
+      const focusables = Array.from(
+        dom.shortcutModal.querySelectorAll<HTMLElement>(
+          "button:not([disabled]), input:not([disabled])",
+        ),
+      );
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (!first || !last) return;
+      if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
     }
   });
 

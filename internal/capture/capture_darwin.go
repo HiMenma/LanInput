@@ -230,6 +230,12 @@ const (
 	cgEventOtherMouseDown    = 25
 	cgEventOtherMouseUp      = 26
 	cgEventOtherMouseDragged = 27
+	cgEventGesture           = 29 // undocumented gesture event (pinch/rotate)
+)
+
+// HID subtypes carried in a gesture event's subtype field.
+const (
+	cgGestureHIDZoom = 8 // kIOHIDEventTypeZoom (pinch)
 )
 
 // CGEventFlags bits used by the capture layer.
@@ -547,15 +553,16 @@ func mouseButtonFromEvent(cgType uint32, button uint16) (uint16, bool) {
 }
 
 // printableText converts UTF-16 units from CGEventKeyboardGetUnicodeString to
-// a printable string accepted by protocol.InputEvent (control characters are
-// dropped, length is capped at MaxTextBytes on a rune boundary).
+// a printable string accepted by protocol.InputEvent. Control characters and
+// macOS function-key private-use sentinels (U+F700..U+F8FF) are dropped, and
+// length is capped at MaxTextBytes on a rune boundary.
 func printableText(units []uint16) string {
 	if len(units) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	for _, r := range utf16.Decode(units) {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0xfffd {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0xfffd || (r >= 0xf700 && r <= 0xf8ff) {
 			continue
 		}
 		n := len(string(r))
@@ -697,6 +704,42 @@ func goTapCallback(proxy C.uintptr_t, typ C.uint32_t, event C.uintptr_t, refcon 
 	t.handleRaw(uint32(typ), uintptr(event))
 }
 
+// flagsChangedEvents converts a modifier flag transition into protocol key
+// events. Ordinary modifiers track hold/release state. macOS reports CapsLock
+// as a toggled flag rather than a held key, so each CapsLock flag change is a
+// complete physical press: emit a down/up tap so Windows toggles CapsLock once
+// per press in both directions.
+func flagsChangedEvents(k protocol.Key, nowDown, wasDown bool, mods protocol.Mods, ts int64) []protocol.InputEvent {
+	if k == protocol.KeyUnknown || nowDown == wasDown {
+		return nil
+	}
+	ev := protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(k), Mods: mods, TimestampUs: ts}
+	if k == protocol.KeyCapsLock {
+		up := ev
+		up.Kind = protocol.KindKeyUp
+		return []protocol.InputEvent{ev, up}
+	}
+	if !nowDown {
+		ev.Kind = protocol.KindKeyUp
+	}
+	return []protocol.InputEvent{ev}
+}
+
+// zoomEvent converts a CGEvent gesture sample into a protocol zoom event.
+// Only pinch (zoom) gestures are forwarded; rotate and smart-zoom gestures are
+// ignored. The magnification delta is clamped so one event cannot produce an
+// unbounded zoom burst.
+func zoomEvent(subtype uint32, value float64, mods protocol.Mods, ts int64) (protocol.InputEvent, bool) {
+	if subtype != cgGestureHIDZoom {
+		return protocol.InputEvent{}, false
+	}
+	delta := protocol.ClampZoomDelta(float32(value))
+	if delta == 0 {
+		return protocol.InputEvent{}, false
+	}
+	return protocol.InputEvent{Kind: protocol.KindZoom, Mods: mods, Y: delta, TimestampUs: ts}, true
+}
+
 func (t *Tap) handleRaw(typ uint32, event uintptr) {
 	var raw C.li_raw_event
 	C.li_read_raw(C.uintptr_t(event), C.uint32_t(typ), &raw)
@@ -740,14 +783,9 @@ func (t *Tap) handleRaw(typ uint32, event uintptr) {
 		nowDown := flags&mask != 0
 		wasDown := t.prevFlags&mask != 0
 		t.prevFlags = flags
-		if nowDown == wasDown {
-			return
+		for _, ev := range flagsChangedEvents(k, nowDown, wasDown, mods, ts) {
+			t.handler(ev)
 		}
-		kind := protocol.KindKeyUp
-		if nowDown {
-			kind = protocol.KindKeyDown
-		}
-		t.handler(protocol.InputEvent{Kind: kind, Code: uint16(k), Mods: mods, TimestampUs: ts})
 
 	case cgEventMouseMoved, cgEventLeftMouseDragged, cgEventRightMouseDragged, cgEventOtherMouseDragged:
 		dx, dy := float32(raw.delta_x), float32(raw.delta_y)
@@ -777,6 +815,11 @@ func (t *Tap) handleRaw(typ uint32, event uintptr) {
 			ev.Y = float32(raw.line_y)
 		}
 		if ev.X != 0 || ev.Y != 0 {
+			t.handler(ev)
+		}
+
+	case cgEventGesture:
+		if ev, ok := zoomEvent(uint32(raw.gesture_subtype), float64(raw.gesture_value), mods, ts); ok {
 			t.handler(ev)
 		}
 	}

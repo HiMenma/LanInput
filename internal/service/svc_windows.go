@@ -147,6 +147,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	defer log.Infof("lan-input service stopped")
 
 	log.Infof("lan-input service %s starting: listen %s:%d data=%s", protocol.AppVersion, cfg.Host, cfg.Port, s.dataDir)
+	log.Infof("config: allowPairing=%v acceptOnStart=%v heartbeat=%dms metaAsCtrl=%v", cfg.AllowPairing, cfg.AcceptOnStart, cfg.HeartbeatMS, cfg.MetaAsCtrl)
 	enableServicePrivileges(log)
 
 	hostname, _ := os.Hostname()
@@ -195,6 +196,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		Paused:           !cfg.AcceptOnStart,
 		HeartbeatMS:      cfg.HeartbeatMS,
 		HeartbeatTimeout: 12 * time.Second,
+		Clipboard:        s.hub,
 	}, log)
 	if err := srv.Start(ctx); err != nil {
 		return fmt.Errorf("receiver: %w", err)

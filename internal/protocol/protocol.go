@@ -45,6 +45,7 @@ const (
 	FrameControl       FrameType = 0x08
 	FramePing          FrameType = 0x09
 	FramePong          FrameType = 0x0A
+	FrameClipboard     FrameType = 0x0B
 	FrameInput         FrameType = 0x20
 	// FrameIPCRelease is only used on the local Windows service-to-agent pipe.
 	FrameIPCRelease FrameType = 0x30

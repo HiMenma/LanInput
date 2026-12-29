@@ -3,6 +3,14 @@
 
 static CFMachPortRef g_tap = NULL;
 
+// LI_EVENT_GESTURE is the undocumented Quartz gesture event type (29). It
+// carries trackpad pinch/rotate gestures that have no public CGEventType name.
+#define LI_EVENT_GESTURE 29
+// Private CGEvent field IDs used by gesture events: 110 is the HID subtype
+// (8 = zoom/magnify) and 113 is the magnification delta.
+#define LI_GESTURE_FIELD_SUBTYPE 110
+#define LI_GESTURE_FIELD_ZOOM 113
+
 // li_tap_callback intercepts every event in the mask and suppresses local
 // delivery by returning NULL. Events are handed to Go, which forwards them to
 // the paired Windows receiver while remote control is active.
@@ -35,6 +43,8 @@ CFMachPortRef li_tap_create(void) {
     mask |= CGEventMaskBit(kCGEventRightMouseDragged);
     mask |= CGEventMaskBit(kCGEventOtherMouseDragged);
     mask |= CGEventMaskBit(kCGEventScrollWheel);
+    // Include gesture events so trackpad pinch can be forwarded as zoom.
+    mask |= CGEventMaskBit((CGEventType)LI_EVENT_GESTURE);
 
     // An active tap (kCGEventTapOptionDefault) at the session level can
     // suppress events and requires Accessibility permission.
@@ -113,6 +123,10 @@ void li_read_raw(uintptr_t event_ptr, uint32_t type, li_raw_event *out) {
         out->point_y = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1);
         out->point_x = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2);
         out->continuous = (uint32_t)CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous);
+    }
+    if (type == LI_EVENT_GESTURE) {
+        out->gesture_subtype = (uint32_t)CGEventGetIntegerValueField(event, (CGEventField)LI_GESTURE_FIELD_SUBTYPE);
+        out->gesture_value = CGEventGetDoubleValueField(event, (CGEventField)LI_GESTURE_FIELD_ZOOM);
     }
     if (type == kCGEventKeyDown) {
         UniChar buf[8];

@@ -66,7 +66,7 @@ func cleanName(name string) string {
 func dialTLS(ctx context.Context, id *identity.Identity, endpoint, expectedFP string) (*tls.Conn, error) {
 	raw, err := (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 10 * time.Second}).DialContext(ctx, "tcp", endpoint)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("dial %s: %w", endpoint, err)
 	}
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
@@ -83,7 +83,7 @@ func dialTLS(ctx context.Context, id *identity.Identity, endpoint, expectedFP st
 	defer cancel()
 	if err := conn.HandshakeContext(hctx); err != nil {
 		raw.Close()
-		return nil, err
+		return nil, fmt.Errorf("tls handshake with %s: %w", endpoint, err)
 	}
 	return conn, nil
 }
@@ -126,12 +126,12 @@ func Pair(ctx context.Context, id *identity.Identity, endpoint string, cb PairCa
 		Nonce:    nonce,
 	}
 	if err := writeJSON(conn, protocol.FramePairRequest, req); err != nil {
-		return trust.Peer{}, err
+		return trust.Peer{}, fmt.Errorf("send PairRequest: %w", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	typ, payload, err := protocol.ReadFrame(conn)
 	if err != nil {
-		return trust.Peer{}, err
+		return trust.Peer{}, fmt.Errorf("read PairChallenge: %w", err)
 	}
 	if typ == protocol.FramePairResult {
 		var res protocol.PairResult
@@ -172,11 +172,11 @@ func Pair(ctx context.Context, id *identity.Identity, endpoint string, cb PairCa
 		AppVersion:  challenge.Device.AppVersion,
 	})
 	if err != nil {
-		return trust.Peer{}, err
+		return trust.Peer{}, fmt.Errorf("local pairing confirmation: %w", err)
 	}
 	confirm := protocol.PairConfirm{RequestID: challenge.RequestID, Approved: approved}
 	if err := writeJSON(conn, protocol.FramePairConfirm, confirm); err != nil {
-		return trust.Peer{}, err
+		return trust.Peer{}, fmt.Errorf("send PairConfirm: %w", err)
 	}
 	if !approved {
 		return trust.Peer{}, ErrPairingRejected
@@ -188,7 +188,7 @@ func Pair(ctx context.Context, id *identity.Identity, endpoint string, cb PairCa
 	_ = conn.SetReadDeadline(time.Now().Add(wait))
 	typ, payload, err = protocol.ReadFrame(conn)
 	if err != nil {
-		return trust.Peer{}, err
+		return trust.Peer{}, fmt.Errorf("wait for PairResult: %w", err)
 	}
 	if typ != protocol.FramePairResult {
 		return trust.Peer{}, fmt.Errorf("sender: expected PairResult, got frame 0x%02x", byte(typ))
@@ -230,6 +230,9 @@ type Session struct {
 	latency atomic.Int64
 	done    chan struct{}
 
+	clipMu      sync.Mutex
+	clipHandler func(text string)
+
 	closeOnce sync.Once
 	errMu     sync.Mutex
 	err       error
@@ -267,13 +270,13 @@ func Dial(ctx context.Context, id *identity.Identity, target Target, log *loggin
 	}
 	if err := writeJSON(conn, protocol.FrameClientHello, hello); err != nil {
 		conn.Close()
-		return nil, err
+		return nil, fmt.Errorf("send ClientHello: %w", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	typ, payload, err := protocol.ReadFrame(conn)
 	if err != nil {
 		conn.Close()
-		return nil, err
+		return nil, fmt.Errorf("read SessionAccept: %w", err)
 	}
 	if typ == protocol.FrameSessionReject {
 		var rej protocol.SessionReject
@@ -293,6 +296,10 @@ func Dial(ctx context.Context, id *identity.Identity, target Target, log *loggin
 		conn.Close()
 		return nil, err
 	}
+	if accept.SessionID == "" {
+		conn.Close()
+		return nil, errors.New("sender: SessionAccept missing session id")
+	}
 	if accept.Device.Fingerprint != "" {
 		gotFP, err := identity.NormalizeFingerprint(accept.Device.Fingerprint)
 		if err != nil || subtle.ConstantTimeCompare([]byte(gotFP), []byte(fp)) != 1 {
@@ -311,7 +318,7 @@ func Dial(ctx context.Context, id *identity.Identity, target Target, log *loggin
 	}
 	go s.readLoop()
 	go s.pingLoop()
-	log.Infof("session %s established with %q at %s", accept.SessionID, cleanName(accept.Device.Name), target.Endpoint)
+	log.Infof("session %s established with %q at %s (heartbeat %dms)", accept.SessionID, cleanName(accept.Device.Name), target.Endpoint, accept.HeartbeatMS)
 	return s, nil
 }
 
@@ -386,11 +393,48 @@ func (s *Session) SendInput(ev protocol.InputEvent) error {
 	return s.writeFrame(protocol.FrameInput, payload)
 }
 
+// SendClipboard sends clipboard text to the receiver.
+func (s *Session) SendClipboard(text string) error {
+	payload, err := (protocol.Clipboard{Text: text}).Encode()
+	if err != nil {
+		return err
+	}
+	return s.writeFrame(protocol.FrameClipboard, payload)
+}
+
+// SetClipboardHandler installs the callback invoked for clipboard text from
+// the receiver. The handler runs on the session read loop and must return
+// promptly; pass nil to remove it.
+func (s *Session) SetClipboardHandler(fn func(text string)) {
+	s.clipMu.Lock()
+	s.clipHandler = fn
+	s.clipMu.Unlock()
+}
+
+// heartbeatReadTimeout returns how long the sender waits for any frame from
+// the receiver before declaring the session dead. The receiver answers every
+// Ping, so the window is three heartbeat intervals with an 8-second floor for
+// the default 2-second interval and slower links.
+func heartbeatReadTimeout(heartbeatMS int) time.Duration {
+	timeout := 8 * time.Second
+	if heartbeatMS > 0 {
+		if hb := 3 * time.Duration(heartbeatMS) * time.Millisecond; hb > timeout {
+			timeout = hb
+		}
+	}
+	return timeout
+}
+
 func (s *Session) readLoop() {
+	timeout := heartbeatReadTimeout(s.accept.HeartbeatMS)
 	for {
-		_ = s.conn.SetReadDeadline(time.Now().Add(8 * time.Second))
+		_ = s.conn.SetReadDeadline(time.Now().Add(timeout))
 		typ, payload, err := protocol.ReadFrame(s.conn)
 		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				err = fmt.Errorf("heartbeat timeout: no frames from receiver for %s", timeout)
+			}
 			s.finish(err)
 			return
 		}
@@ -413,6 +457,19 @@ func (s *Session) readLoop() {
 			s.pingMu.Unlock()
 			if ok {
 				s.latency.Store(int64(time.Since(sent)))
+			}
+		}
+		if typ == protocol.FrameClipboard {
+			msg, err := protocol.DecodeClipboard(payload)
+			if err != nil {
+				s.log.Warnf("session %s invalid clipboard frame: %v", s.accept.SessionID, err)
+				continue
+			}
+			s.clipMu.Lock()
+			handler := s.clipHandler
+			s.clipMu.Unlock()
+			if handler != nil {
+				handler(msg.Text)
 			}
 		}
 	}
