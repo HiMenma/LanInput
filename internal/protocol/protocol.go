@@ -46,7 +46,10 @@ const (
 	FramePing          FrameType = 0x09
 	FramePong          FrameType = 0x0A
 	FrameClipboard     FrameType = 0x0B
-	FrameInput         FrameType = 0x20
+	// FrameDisplayTopology carries a DisplayTopology JSON message in either
+	// direction so both peers know each other's screen layout.
+	FrameDisplayTopology FrameType = 0x0C
+	FrameInput           FrameType = 0x20
 	// FrameIPCRelease is only used on the local Windows service-to-agent pipe.
 	FrameIPCRelease FrameType = 0x30
 )

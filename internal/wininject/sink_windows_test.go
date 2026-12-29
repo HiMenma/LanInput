@@ -8,6 +8,21 @@ import (
 	"unsafe"
 )
 
+// TestAbsoluteMouseInputFlags verifies that absolute pointer moves use
+// MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK with the
+// normalized coordinates in dx/dy.
+func TestAbsoluteMouseInputFlags(t *testing.T) {
+	in := absoluteMouseMoveInput(32768, 16384)
+	mi := (*winMouseInput)(unsafe.Pointer(&in.data[0]))
+	wantFlags := uint32(mouseEventMove | mouseEventAbsolute | mouseEventVirtualDesk)
+	if wantFlags != 0xC001 {
+		t.Fatalf("absolute flags = %#x, want 0xc001", wantFlags)
+	}
+	if in.typ != inputMouse || mi.dx != 32768 || mi.dy != 16384 || mi.dwFlags != wantFlags {
+		t.Fatalf("unexpected absolute INPUT %+v / %+v", in, *mi)
+	}
+}
+
 // TestScanKeyInputFlags verifies that hardware scan-code injection uses
 // wVk=0 with KEYEVENTF_SCANCODE, never KEYEVENTF_UNICODE.
 func TestScanKeyInputFlags(t *testing.T) {

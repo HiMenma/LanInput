@@ -25,7 +25,22 @@ typedef struct {
     double gesture_value;
     uint32_t text_len;
     uint16_t text[8];
+    double cursor_x;
+    double cursor_y;
+    uint32_t has_cursor;
 } li_raw_event;
+
+// li_display is one active monitor in global display coordinates (points).
+typedef struct {
+    uint32_t display_id;
+    int32_t x;
+    int32_t y;
+    int32_t width;
+    int32_t height;
+    int32_t pixel_width;
+    int32_t pixel_height;
+    int32_t is_main;
+} li_display;
 
 CFMachPortRef li_tap_create(void);
 CFRunLoopSourceRef li_tap_source(CFMachPortRef tap);
@@ -45,5 +60,8 @@ int li_post_preflight(void);
 
 void li_cursor_lock(void);
 void li_cursor_unlock(void);
+int li_cursor_location(double *x, double *y);
+void li_cursor_warp(double x, double y);
+int li_displays(li_display *out, int max);
 
 #endif

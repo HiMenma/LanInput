@@ -233,6 +233,10 @@ type Session struct {
 	clipMu      sync.Mutex
 	clipHandler func(text string)
 
+	topoMu      sync.Mutex
+	topology    protocol.DisplayTopology
+	topoHandler func(protocol.DisplayTopology)
+
 	closeOnce sync.Once
 	errMu     sync.Mutex
 	err       error
@@ -411,6 +415,35 @@ func (s *Session) SetClipboardHandler(fn func(text string)) {
 	s.clipMu.Unlock()
 }
 
+// SendTopology reports this machine's display layout to the receiver for
+// multi-display coordinate mapping.
+func (s *Session) SendTopology(t protocol.DisplayTopology) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	return s.writeFrame(protocol.FrameDisplayTopology, payload)
+}
+
+// Topology returns the most recent display layout reported by the receiver.
+func (s *Session) Topology() protocol.DisplayTopology {
+	s.topoMu.Lock()
+	defer s.topoMu.Unlock()
+	return s.topology.Clone()
+}
+
+// SetTopologyHandler installs the callback invoked when the receiver reports
+// or updates its display layout. The handler runs on the session read loop and
+// must return promptly; pass nil to remove it.
+func (s *Session) SetTopologyHandler(fn func(protocol.DisplayTopology)) {
+	s.topoMu.Lock()
+	s.topoHandler = fn
+	s.topoMu.Unlock()
+}
+
 // heartbeatReadTimeout returns how long the sender waits for any frame from
 // the receiver before declaring the session dead. The receiver answers every
 // Ping, so the window is three heartbeat intervals with an 8-second floor for
@@ -470,6 +503,20 @@ func (s *Session) readLoop() {
 			s.clipMu.Unlock()
 			if handler != nil {
 				handler(msg.Text)
+			}
+		}
+		if typ == protocol.FrameDisplayTopology {
+			var topo protocol.DisplayTopology
+			if err := json.Unmarshal(payload, &topo); err != nil || topo.Validate() != nil {
+				s.log.Warnf("session %s invalid display topology frame", s.accept.SessionID)
+				continue
+			}
+			s.topoMu.Lock()
+			s.topology = topo.Clone()
+			handler := s.topoHandler
+			s.topoMu.Unlock()
+			if handler != nil {
+				handler(topo.Clone())
 			}
 		}
 	}

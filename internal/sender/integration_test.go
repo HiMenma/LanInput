@@ -533,3 +533,75 @@ func TestControlActivationFailureKeepsStatusHonest(t *testing.T) {
 		return calls >= 1 && len(events) >= 1 && st.Session != nil && st.Session.ControlActive
 	})
 }
+
+func TestDisplayTopologyExchange(t *testing.T) {
+	dir := t.TempDir()
+	serverID, err := identity.LoadOrCreate(filepath.Join(dir, "receiver-identity.json"), "Test Windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTrust, err := trust.Load(filepath.Join(dir, "receiver-peers.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteTopo := protocol.DisplayTopology{Displays: []protocol.Display{
+		{ID: "w1", X: 0, Y: 0, Width: 1920, Height: 1080, Primary: true},
+		{ID: "w2", X: 1920, Y: 0, Width: 1920, Height: 1080},
+	}}
+	srv := receiver.New(serverID, serverTrust, &recInjector{}, receiver.Config{
+		Host:     "127.0.0.1",
+		Port:     -1,
+		Topology: func() protocol.DisplayTopology { return remoteTopo },
+	}, logging.NewMemory(nil))
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	senderID, err := identity.Generate("Test Mac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serverTrust.Add(trust.Peer{
+		Fingerprint: senderID.Fingerprint(),
+		DeviceID:    senderID.DeviceID,
+		Name:        "Test Mac",
+		Role:        protocol.RoleSender,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sess, err := sender.Dial(ctx, senderID, sender.Target{Endpoint: srv.Addr(), Fingerprint: serverID.Fingerprint()}, logging.NewMemory(nil))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer sess.Close()
+
+	// The receiver reports its layout right after SessionAccept.
+	waitFor(t, "receiver display topology", 2*time.Second, func() bool {
+		return len(sess.Topology().Displays) == 2
+	})
+	got := sess.Topology()
+	if got.Displays[0] != remoteTopo.Displays[0] || got.Displays[1] != remoteTopo.Displays[1] {
+		t.Fatalf("topology = %+v, want %+v", got, remoteTopo)
+	}
+
+	// The sender reports its layout and the receiver records it on the session.
+	localTopo := protocol.DisplayTopology{Displays: []protocol.Display{
+		{ID: "m1", X: 0, Y: 0, Width: 1440, Height: 900, Scale: 2, Primary: true},
+	}}
+	if err := sess.SendTopology(localTopo); err != nil {
+		t.Fatalf("SendTopology: %v", err)
+	}
+	waitFor(t, "receiver sees sender displays", 2*time.Second, func() bool {
+		st := srv.Status()
+		return st.Session != nil && st.Session.PeerDisplays == 1
+	})
+
+	// Invalid topologies are rejected before hitting the wire.
+	if err := sess.SendTopology(protocol.DisplayTopology{Displays: []protocol.Display{{Width: 0, Height: 10}}}); err == nil {
+		t.Fatal("invalid topology should fail validation")
+	}
+}

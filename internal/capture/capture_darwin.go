@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,15 +75,73 @@ func SettingsURL(which string) string {
 	}
 }
 
-// EventHandler receives every captured event. It runs on the event tap thread
-// and must return quickly (enqueue, do not perform network I/O).
-type EventHandler func(protocol.InputEvent)
+// Displays returns the active displays in global display coordinates (points,
+// origin at the main display's top-left corner). Scale is the backing pixel
+// ratio (2 for Retina displays).
+func Displays() []protocol.Display {
+	var raw [protocol.MaxDisplays]C.li_display
+	n := int(C.li_displays(&raw[0], C.int(len(raw))))
+	if n <= 0 {
+		return nil
+	}
+	out := make([]protocol.Display, 0, n)
+	for i := 0; i < n; i++ {
+		d := raw[i]
+		scale := 0.0
+		if d.width > 0 && d.pixel_width > 0 {
+			scale = float64(d.pixel_width) / float64(d.width)
+		}
+		out = append(out, protocol.Display{
+			ID:      strconv.FormatUint(uint64(d.display_id), 10),
+			X:       int(d.x),
+			Y:       int(d.y),
+			Width:   int(d.width),
+			Height:  int(d.height),
+			Scale:   scale,
+			Primary: d.is_main != 0,
+		})
+	}
+	return out
+}
 
-// Tap is a running CGEventTap that suppresses local event delivery.
+// CursorLocation returns the pointer position in global display coordinates.
+// ok is false when macOS did not provide a location.
+func CursorLocation() (x, y float64, ok bool) {
+	var cx, cy C.double
+	if C.li_cursor_location(&cx, &cy) == 0 {
+		return 0, 0, false
+	}
+	return float64(cx), float64(cy), true
+}
+
+// WarpCursor moves the pointer to a global display coordinate without
+// generating mouse events.
+func WarpCursor(x, y float64) {
+	C.li_cursor_warp(C.double(x), C.double(y))
+}
+
+// Event is one captured input event plus the pointer's position in global
+// display coordinates for mouse events.
+type Event struct {
+	Input     protocol.InputEvent
+	CursorX   float64
+	CursorY   float64
+	HasCursor bool
+}
+
+// EventHandler receives every captured event. It runs on the event tap thread
+// and must return quickly (enqueue, do not perform network I/O). It returns
+// true to suppress local delivery of the event and false to pass it through to
+// local applications.
+type EventHandler func(Event) bool
+
+// Tap is a running CGEventTap that suppresses local event delivery unless
+// pass-through is enabled.
 type Tap struct {
-	handler  EventHandler
-	stopFlag atomic.Bool
-	done     chan struct{}
+	handler     EventHandler
+	stopFlag    atomic.Bool
+	passThrough atomic.Bool
+	done        chan struct{}
 
 	mu           sync.Mutex
 	tap          C.CFMachPortRef
@@ -693,15 +752,28 @@ func (t *Tap) UnlockCursor() {
 	t.cursorLocked = false
 }
 
+// SetPassThrough controls whether captured events are delivered to local
+// applications (true) or suppressed (false, the default). The edge-switching
+// state machine enables pass-through while the pointer is on the local desktop.
+func (t *Tap) SetPassThrough(pass bool) {
+	if t == nil {
+		return
+	}
+	t.passThrough.Store(pass)
+}
+
 //export goTapCallback
-func goTapCallback(proxy C.uintptr_t, typ C.uint32_t, event C.uintptr_t, refcon C.uintptr_t) {
+func goTapCallback(proxy C.uintptr_t, typ C.uint32_t, event C.uintptr_t, refcon C.uintptr_t) C.int {
 	activeMu.RLock()
 	t := activeTap
 	activeMu.RUnlock()
 	if t == nil || t.stopFlag.Load() {
-		return
+		return 1
 	}
-	t.handleRaw(uint32(typ), uintptr(event))
+	if t.handleRaw(uint32(typ), uintptr(event)) {
+		return 1
+	}
+	return 0
 }
 
 // flagsChangedEvents converts a modifier flag transition into protocol key
@@ -740,7 +812,9 @@ func zoomEvent(subtype uint32, value float64, mods protocol.Mods, ts int64) (pro
 	return protocol.InputEvent{Kind: protocol.KindZoom, Mods: mods, Y: delta, TimestampUs: ts}, true
 }
 
-func (t *Tap) handleRaw(typ uint32, event uintptr) {
+// handleRaw converts one raw CGEvent into protocol events and reports whether
+// the underlying event should be suppressed (true) or passed through (false).
+func (t *Tap) handleRaw(typ uint32, event uintptr) bool {
 	var raw C.li_raw_event
 	C.li_read_raw(C.uintptr_t(event), C.uint32_t(typ), &raw)
 	cgType := uint32(raw.etype)
@@ -748,6 +822,18 @@ func (t *Tap) handleRaw(typ uint32, event uintptr) {
 	mods := modsFromFlags(flags)
 	ts := time.Now().UnixMicro()
 	keycode := uint16(raw.keycode)
+
+	emit := func(ev protocol.InputEvent) bool {
+		return t.handler(Event{
+			Input:     ev,
+			CursorX:   float64(raw.cursor_x),
+			CursorY:   float64(raw.cursor_y),
+			HasCursor: raw.has_cursor != 0,
+		})
+	}
+	// Events that map to no protocol event are still suppressed while remote
+	// control owns input, but pass through on the local desktop.
+	drop := func() bool { return !t.passThrough.Load() }
 
 	switch cgType {
 	case cgEventKeyDown:
@@ -766,43 +852,53 @@ func (t *Tap) handleRaw(typ uint32, event uintptr) {
 			}
 			ev.Text = printableText(units[:n])
 		}
-		t.handler(ev)
+		return emit(ev)
 
 	case cgEventKeyUp:
 		k := portableKey(keycode)
 		ev := protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(k), Mods: mods, TimestampUs: ts}
-		t.handler(ev)
+		return emit(ev)
 
 	case cgEventFlagsChanged:
 		k := modifierKey(keycode)
 		if k == protocol.KeyUnknown {
 			t.prevFlags = flags
-			return
+			return drop()
 		}
 		mask := modifierFlag(k)
 		nowDown := flags&mask != 0
 		wasDown := t.prevFlags&mask != 0
 		t.prevFlags = flags
-		for _, ev := range flagsChangedEvents(k, nowDown, wasDown, mods, ts) {
-			t.handler(ev)
+		evs := flagsChangedEvents(k, nowDown, wasDown, mods, ts)
+		if len(evs) == 0 {
+			return drop()
 		}
+		suppress := false
+		for _, ev := range evs {
+			if emit(ev) {
+				suppress = true
+			}
+		}
+		return suppress
 
 	case cgEventMouseMoved, cgEventLeftMouseDragged, cgEventRightMouseDragged, cgEventOtherMouseDragged:
 		dx, dy := float32(raw.delta_x), float32(raw.delta_y)
 		if dx == 0 && dy == 0 {
-			return
+			return drop()
 		}
-		t.handler(protocol.InputEvent{Kind: protocol.KindMouseMove, Mods: mods, X: dx, Y: dy, TimestampUs: ts})
+		return emit(protocol.InputEvent{Kind: protocol.KindMouseMove, Mods: mods, X: dx, Y: dy, TimestampUs: ts})
 
 	case cgEventLeftMouseDown, cgEventRightMouseDown, cgEventOtherMouseDown:
 		if btn, ok := mouseButtonFromEvent(cgType, uint16(raw.button)); ok {
-			t.handler(protocol.InputEvent{Kind: protocol.KindMouseDown, Code: btn, Mods: mods, TimestampUs: ts})
+			return emit(protocol.InputEvent{Kind: protocol.KindMouseDown, Code: btn, Mods: mods, TimestampUs: ts})
 		}
+		return drop()
 
 	case cgEventLeftMouseUp, cgEventRightMouseUp, cgEventOtherMouseUp:
 		if btn, ok := mouseButtonFromEvent(cgType, uint16(raw.button)); ok {
-			t.handler(protocol.InputEvent{Kind: protocol.KindMouseUp, Code: btn, Mods: mods, TimestampUs: ts})
+			return emit(protocol.InputEvent{Kind: protocol.KindMouseUp, Code: btn, Mods: mods, TimestampUs: ts})
 		}
+		return drop()
 
 	case cgEventScrollWheel:
 		ev := protocol.InputEvent{Kind: protocol.KindScroll, Mods: mods, TimestampUs: ts}
@@ -815,12 +911,15 @@ func (t *Tap) handleRaw(typ uint32, event uintptr) {
 			ev.Y = float32(raw.line_y)
 		}
 		if ev.X != 0 || ev.Y != 0 {
-			t.handler(ev)
+			return emit(ev)
 		}
+		return drop()
 
 	case cgEventGesture:
 		if ev, ok := zoomEvent(uint32(raw.gesture_subtype), float64(raw.gesture_value), mods, ts); ok {
-			t.handler(ev)
+			return emit(ev)
 		}
+		return drop()
 	}
+	return drop()
 }

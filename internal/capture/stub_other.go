@@ -34,8 +34,16 @@ func RequestListenEvents() Permissions { return Permissions{} }
 // SettingsURL returns an empty URL off macOS.
 func SettingsURL(string) string { return "" }
 
+// Event is one captured input event plus pointer coordinates.
+type Event struct {
+	Input     protocol.InputEvent
+	CursorX   float64
+	CursorY   float64
+	HasCursor bool
+}
+
 // EventHandler receives captured input events.
-type EventHandler func(protocol.InputEvent)
+type EventHandler func(Event) bool
 
 // Tap is a stub off macOS.
 type Tap struct{}
@@ -43,8 +51,20 @@ type Tap struct{}
 // StartTap always fails off macOS.
 func StartTap(EventHandler) (*Tap, error) { return nil, ErrUnsupported }
 
+// Displays returns no displays off macOS.
+func Displays() []protocol.Display { return nil }
+
+// CursorLocation returns no location off macOS.
+func CursorLocation() (x, y float64, ok bool) { return 0, 0, false }
+
+// WarpCursor is a no-op off macOS.
+func WarpCursor(x, y float64) {}
+
 // Stop is a no-op.
 func (t *Tap) Stop() {}
+
+// SetPassThrough is a no-op.
+func (t *Tap) SetPassThrough(bool) {}
 
 // LockCursor is a no-op.
 func (t *Tap) LockCursor() {}

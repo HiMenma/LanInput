@@ -197,6 +197,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		HeartbeatMS:      cfg.HeartbeatMS,
 		HeartbeatTimeout: 12 * time.Second,
 		Clipboard:        s.hub,
+		Topology:         s.hub.Topology,
 	}, log)
 	if err := srv.Start(ctx); err != nil {
 		return fmt.Errorf("receiver: %w", err)

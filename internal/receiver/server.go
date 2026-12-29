@@ -53,6 +53,9 @@ type Config struct {
 	MaxPendingPairings    int           // default 8
 	Clipboard             Clipboard     // local text clipboard for sync; nil disables clipboard sync
 	ClipboardPollInterval time.Duration // clipboard poll interval; default 400ms
+	// Topology reports this receiver's display layout so the sender can map
+	// multi-display coordinates. Nil disables topology reporting.
+	Topology func() protocol.DisplayTopology
 }
 
 // PairingRequest is a pending pairing shown to the local user/administrator.
@@ -79,6 +82,7 @@ type SessionInfo struct {
 	EventsInjected  uint64    `json:"eventsInjected"`
 	LastSeq         uint64    `json:"lastSeq"`
 	SequenceGaps    uint64    `json:"sequenceGaps"`
+	PeerDisplays    int       `json:"peerDisplays,omitempty"`
 }
 
 // Status is a snapshot for the UI and the service control channel.
@@ -110,6 +114,7 @@ type activeSession struct {
 	gaps             uint64
 	injected         uint64
 	lastInjectLog    time.Time
+	peerTopology     protocol.DisplayTopology
 }
 
 // Server is the receiver core. It is safe for concurrent use.
@@ -672,6 +677,20 @@ func (s *Server) handleSession(conn *tls.Conn, peerFP string, payload []byte) {
 		return
 	}
 
+	// Report this machine's display layout so the sender can map multi-display
+	// coordinates and edge transitions.
+	if s.cfg.Topology != nil {
+		topo := s.cfg.Topology()
+		if len(topo.Displays) > 0 {
+			if err := topo.Validate(); err != nil {
+				s.log.Warnf("session %s: ignoring invalid local display topology: %v", sessionID, err)
+			} else if err := writeSessionJSON(ses, protocol.FrameDisplayTopology, topo); err != nil {
+				s.log.Warnf("session %s: send display topology: %v", sessionID, err)
+				return
+			}
+		}
+	}
+
 	// Clipboard sync runs for the lifetime of the session. Both directions use
 	// the content hash inside Syncer to avoid echoing text back.
 	var clipSyncer *clipboard.Syncer
@@ -732,6 +751,19 @@ func (s *Server) handleSession(conn *tls.Conn, peerFP string, payload []byte) {
 				s.log.Warnf("session %s: send Pong: %v", sessionID, err)
 				return
 			}
+		case protocol.FrameDisplayTopology:
+			var topo protocol.DisplayTopology
+			if err := json.Unmarshal(p, &topo); err != nil || topo.Validate() != nil {
+				s.log.Warnf("session %s invalid display topology frame", sessionID)
+				continue
+			}
+			s.mu.Lock()
+			if s.active == ses {
+				ses.peerTopology = topo.Clone()
+				ses.info.PeerDisplays = len(topo.Displays)
+			}
+			s.mu.Unlock()
+			s.log.Infof("session %s: peer reported %d display(s)", sessionID, len(topo.Displays))
 		case protocol.FrameClipboard:
 			if clipSyncer == nil {
 				continue

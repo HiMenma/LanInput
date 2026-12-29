@@ -25,6 +25,7 @@ import (
 	"laninput/internal/discovery"
 	"laninput/internal/identity"
 	"laninput/internal/logging"
+	"laninput/internal/multiscreen"
 	"laninput/internal/protocol"
 	"laninput/internal/sender"
 	"laninput/internal/shortcuts"
@@ -190,7 +191,7 @@ type Controller struct {
 	controlMu  sync.Mutex
 	capturing  bool
 	activeSess *sender.Session
-	inputCh    chan protocol.InputEvent
+	inputCh    chan capture.Event
 	pumpCancel context.CancelFunc
 	tap        *capture.Tap
 }
@@ -1028,26 +1029,47 @@ func (c *Controller) StartControl() error {
 		return errors.New(msg)
 	}
 
-	ch := make(chan protocol.InputEvent, inputQueueSize)
-	handler := func(ev protocol.InputEvent) {
+	// Report this machine's screen layout and build the multi-display edge
+	// switching machine from both peers' topologies. When neither side has
+	// more than one display, ms.Enabled() is false and the original
+	// single-screen relative pointer path below is used unchanged.
+	localTopology := protocol.DisplayTopology{Displays: capture.Displays()}
+	if localTopology.Validate() == nil && len(localTopology.Displays) > 0 {
+		if err := sess.SendTopology(localTopology); err != nil {
+			c.log.Warnf("send display topology: %v", err)
+		}
+	}
+	ms := multiscreen.New(localTopology, sess.Topology(), multiscreen.Config{})
+	if ms.Enabled() {
+		if x, y, ok := capture.CursorLocation(); ok {
+			ms.SetLocalCursor(x, y)
+		}
+	}
+
+	ch := make(chan capture.Event, inputQueueSize)
+	var suppress atomic.Bool
+	suppress.Store(true)
+	handler := func(ce capture.Event) bool {
 		select {
-		case ch <- ev:
-			return
+		case ch <- ce:
+			return suppress.Load()
 		default:
 		}
-		if ev.Kind == protocol.KindMouseMove || ev.Kind == protocol.KindScroll || ev.Kind == protocol.KindZoom {
+		kind := ce.Input.Kind
+		if kind == protocol.KindMouseMove || kind == protocol.KindScroll || kind == protocol.KindZoom {
 			c.eventsDropped.Add(1)
-			return
+			return suppress.Load()
 		}
 		select {
 		case <-ch:
 		default:
 		}
 		select {
-		case ch <- ev:
+		case ch <- ce:
 		default:
 			c.eventsDropped.Add(1)
 		}
+		return suppress.Load()
 	}
 
 	tap, err := capture.StartTap(handler)
@@ -1076,6 +1098,24 @@ func (c *Controller) StartControl() error {
 		return errors.New(msg)
 	}
 	tap.LockCursor()
+	if ms.Enabled() {
+		// Position the remote pointer at the center of the remote desktop so
+		// the first relative delta starts from a known absolute location.
+		nx, ny := ms.RemoteNormalized()
+		if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindMouseMoveAbs, X: float32(nx), Y: float32(ny)}); err != nil {
+			tap.Stop()
+			_ = sess.SetActive(false)
+			msg := "初始化远程指针失败：" + err.Error()
+			c.mu.Lock()
+			if c.sess == sess {
+				c.lastError = msg
+			}
+			c.mu.Unlock()
+			c.emit()
+			c.log.Warnf("%s", msg)
+			return errors.New(msg)
+		}
+	}
 
 	pumpCtx, pumpCancel := context.WithCancel(c.ctx)
 	c.mu.Lock()
@@ -1095,12 +1135,12 @@ func (c *Controller) StartControl() error {
 	c.lastError = ""
 	c.mu.Unlock()
 	c.emit()
-	c.log.Infof("remote control started: capturing input for %q", c.conn.DeviceName)
+	c.log.Infof("remote control started: capturing input for %q (multi-display edge switching: %v)", c.conn.DeviceName, ms.Enabled())
 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		c.inputPump(pumpCtx, sess, ch)
+		c.inputPump(pumpCtx, sess, ch, tap, ms, &suppress)
 	}()
 	return nil
 }
@@ -1169,12 +1209,17 @@ func (c *Controller) stopControlLocked(deactivate bool) error {
 	return nil
 }
 
-func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-chan protocol.InputEvent) {
+func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-chan capture.Event, tap *capture.Tap, ms *multiscreen.Machine, suppress *atomic.Bool) {
+	stopOnError := func(format string, args ...any) {
+		c.log.Warnf(format, args...)
+		go func() { _ = c.StopControl() }()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case ev := <-ch:
+		case ce := <-ch:
+			ev := ce.Input
 			// Drain remaining events and stop capture when the release chord or
 			// the toggle chord arrives inside the captured stream (swallowed).
 			if c.matchesReleaseChord(ev) {
@@ -1197,6 +1242,60 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 						return
 					case <-ch:
 					}
+				}
+			}
+			if ms.Enabled() {
+				if ms.State() == multiscreen.StateLocal {
+					if ev.Kind == protocol.KindMouseMove {
+						// Use the captured global display coordinates when
+						// available so multi-display tracking cannot drift.
+						var res multiscreen.Result
+						if ce.HasCursor {
+							res = ms.SyncLocalCursor(ce.CursorX, ce.CursorY)
+						} else {
+							res = ms.MoveLocal(float64(ev.X), float64(ev.Y))
+						}
+						if res.Transition != nil {
+							if err := sess.SetActive(true); err != nil {
+								stopOnError("edge switch activate remote control: %v", err)
+								return
+							}
+							suppress.Store(true)
+							tap.SetPassThrough(false)
+							tap.LockCursor()
+							if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindMouseMoveAbs, X: float32(res.RemoteX), Y: float32(res.RemoteY)}); err != nil {
+								stopOnError("send absolute pointer entry: %v", err)
+								return
+							}
+							c.eventsSent.Add(1)
+							c.log.Infof("edge switch local -> remote (x=%.3f y=%.3f)", res.RemoteX, res.RemoteY)
+						}
+					}
+					// While the pointer is on the local desktop events pass
+					// through to macOS and are not forwarded to the receiver.
+					continue
+				}
+				if ev.Kind == protocol.KindMouseMove {
+					res := ms.MoveRemote(float64(ev.X), float64(ev.Y))
+					if res.Transition != nil {
+						if err := sess.SetActive(false); err != nil {
+							c.log.Warnf("edge switch release remote input: %v", err)
+						}
+						tap.UnlockCursor()
+						capture.WarpCursor(res.Transition.LocalX, res.Transition.LocalY)
+						suppress.Store(false)
+						tap.SetPassThrough(true)
+						c.log.Infof("edge switch remote -> local (x=%.0f y=%.0f)", res.Transition.LocalX, res.Transition.LocalY)
+						continue
+					}
+					if res.SendRemote {
+						if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindMouseMoveAbs, X: float32(res.RemoteX), Y: float32(res.RemoteY)}); err != nil {
+							stopOnError("send input (kind=%d): %v", ev.Kind, err)
+							return
+						}
+						c.eventsSent.Add(1)
+					}
+					continue
 				}
 			}
 			if err := sess.SendInput(ev); err != nil {

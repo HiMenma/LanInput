@@ -167,6 +167,36 @@ func TestFlagsChangedCapsLockEmitsTap(t *testing.T) {
 	}
 }
 
+func TestDisplaysReportValidTopology(t *testing.T) {
+	displays := Displays()
+	if len(displays) == 0 {
+		t.Fatal("expected at least one active display")
+	}
+	primary := 0
+	for _, d := range displays {
+		if d.ID == "" || d.Width <= 0 || d.Height <= 0 {
+			t.Fatalf("invalid display %+v", d)
+		}
+		if d.Primary {
+			primary++
+		}
+	}
+	if primary != 1 {
+		t.Fatalf("primary displays = %d, want 1", primary)
+	}
+	topo := protocol.DisplayTopology{Displays: displays}
+	if err := topo.Validate(); err != nil {
+		t.Fatalf("topology validation: %v", err)
+	}
+	x, y, ok := CursorLocation()
+	if !ok {
+		t.Fatal("CursorLocation failed")
+	}
+	if math.IsNaN(x) || math.IsNaN(y) {
+		t.Fatalf("cursor location = (%v,%v)", x, y)
+	}
+}
+
 func TestEventTapErrorMentionsMissingPermissions(t *testing.T) {
 	err := eventTapError(Permissions{})
 	if err == nil || !strings.Contains(err.Error(), "Accessibility") || !strings.Contains(err.Error(), "Input Monitoring") {

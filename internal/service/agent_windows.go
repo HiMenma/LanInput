@@ -81,6 +81,18 @@ func RunAgent(pipeName, token, logPath string, metaAsCtrl bool) error {
 	}
 	log.Infof("agent authenticated with service")
 
+	// Report the interactive session's display layout so the service can
+	// forward it to the sender for multi-display coordinate mapping.
+	if topo := wininject.Topology(); len(topo.Displays) > 0 && topo.Validate() == nil {
+		if payload, err := json.Marshal(topo); err == nil {
+			if err := protocol.WriteFrame(conn, protocol.FrameDisplayTopology, payload); err != nil {
+				log.Warnf("agent: send display topology: %v", err)
+			} else {
+				log.Infof("agent: reported %d display(s)", len(topo.Displays))
+			}
+		}
+	}
+
 	var lastWarn time.Time
 	warn := func(format string, args ...any) {
 		if time.Since(lastWarn) < 3*time.Second {
