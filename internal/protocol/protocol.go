@@ -49,7 +49,12 @@ const (
 	// FrameDisplayTopology carries a DisplayTopology JSON message in either
 	// direction so both peers know each other's screen layout.
 	FrameDisplayTopology FrameType = 0x0C
-	FrameInput           FrameType = 0x20
+	// FramePauseState carries a PauseState JSON message from the receiver to
+	// the sender: sent right after SessionAccept and whenever the receiver's
+	// local pause switch changes, so the sender stops injecting while paused
+	// and waits for explicit user confirmation before resuming.
+	FramePauseState FrameType = 0x0D
+	FrameInput      FrameType = 0x20
 	// FrameIPCRelease is only used on the local Windows service-to-agent pipe.
 	FrameIPCRelease FrameType = 0x30
 )
@@ -118,6 +123,15 @@ type SessionReject struct {
 // Control enables or disables input injection on the receiver.
 type Control struct {
 	Active bool `json:"active"`
+}
+
+// PauseState reports whether the receiver is currently accepting input. It is
+// sent right after SessionAccept and whenever the local pause switch changes
+// (tray/ctl pause or resume). A paused receiver releases held keys and ignores
+// Control{active:true}; the sender must stop injecting and re-confirm with the
+// user after the receiver resumes.
+type PauseState struct {
+	Paused bool `json:"paused"`
 }
 
 // Ping and Pong implement the application-level heartbeat. TS is the sender's

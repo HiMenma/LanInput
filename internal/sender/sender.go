@@ -237,6 +237,10 @@ type Session struct {
 	topology    protocol.DisplayTopology
 	topoHandler func(protocol.DisplayTopology)
 
+	pauseMu      sync.Mutex
+	paused       bool
+	pauseHandler func(bool)
+
 	closeOnce sync.Once
 	errMu     sync.Mutex
 	err       error
@@ -444,6 +448,23 @@ func (s *Session) SetTopologyHandler(fn func(protocol.DisplayTopology)) {
 	s.topoMu.Unlock()
 }
 
+// Paused reports whether the receiver last reported its local input as paused.
+func (s *Session) Paused() bool {
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
+	return s.paused
+}
+
+// SetPauseHandler installs the callback invoked whenever the receiver reports
+// a pause state change (including the initial state right after SessionAccept).
+// The handler runs on the session read loop and must return promptly; pass nil
+// to remove it.
+func (s *Session) SetPauseHandler(fn func(paused bool)) {
+	s.pauseMu.Lock()
+	s.pauseHandler = fn
+	s.pauseMu.Unlock()
+}
+
 // heartbeatReadTimeout returns how long the sender waits for any frame from
 // the receiver before declaring the session dead. The receiver answers every
 // Ping, so the window is three heartbeat intervals with an 8-second floor for
@@ -517,6 +538,20 @@ func (s *Session) readLoop() {
 			s.topoMu.Unlock()
 			if handler != nil {
 				handler(topo.Clone())
+			}
+		}
+		if typ == protocol.FramePauseState {
+			var msg protocol.PauseState
+			if err := json.Unmarshal(payload, &msg); err != nil {
+				s.log.Warnf("session %s invalid pause state frame: %v", s.accept.SessionID, err)
+				continue
+			}
+			s.pauseMu.Lock()
+			s.paused = msg.Paused
+			handler := s.pauseHandler
+			s.pauseMu.Unlock()
+			if handler != nil {
+				handler(msg.Paused)
 			}
 		}
 	}

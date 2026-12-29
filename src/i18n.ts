@@ -83,12 +83,14 @@ const zh = {
   "conn.stamp.connecting": "正在连接",
   "conn.stamp.connected": "已连接",
   "conn.stamp.controlling": "正在控制",
+  "conn.stamp.paused": "已暂停",
   "conn.stamp.reconnecting": "重新连接中",
   "conn.stamp.error": "连接失败",
   "conn.label.disconnected": "未连接",
   "conn.label.connecting": "连接中",
   "conn.label.connected": "已连接",
   "conn.label.controlling": "控制中",
+  "conn.label.paused": "已暂停",
   "conn.label.reconnecting": "重连中",
   "conn.label.error": "连接失败",
 
@@ -122,6 +124,12 @@ const zh = {
   "shortcut.errConflict": "切换热键与全局释放热键不能相同",
   "control.start": "开始远程控制",
   "control.stop": "停止远程控制",
+  "control.resumePaused": "恢复控制",
+  "control.continue": "继续控制",
+  "control.hint.receiverPaused":
+    "Windows 端已暂停输入，已停止注入。请在 Windows 托盘点击「恢复输入」后再继续控制。",
+  "control.hint.resumeReady":
+    "Windows 端已恢复输入。点击「继续控制」确认后才会重新开始注入。",
   "control.hint.capturing":
     "正在捕获本机键盘、鼠标与触控板，本地指针已锁定并隐藏。按 {release} 可立即释放。",
   "control.hint.connectedReady":
@@ -263,12 +271,14 @@ const en: Record<MessageKey, string> = {
   "conn.stamp.connecting": "Connecting",
   "conn.stamp.connected": "Connected",
   "conn.stamp.controlling": "Controlling",
+  "conn.stamp.paused": "Paused",
   "conn.stamp.reconnecting": "Reconnecting",
   "conn.stamp.error": "Connection failed",
   "conn.label.disconnected": "Disconnected",
   "conn.label.connecting": "Connecting",
   "conn.label.connected": "Connected",
   "conn.label.controlling": "Controlling",
+  "conn.label.paused": "Paused",
   "conn.label.reconnecting": "Reconnecting",
   "conn.label.error": "Connection failed",
 
@@ -302,6 +312,12 @@ const en: Record<MessageKey, string> = {
   "shortcut.errConflict": "Toggle and release shortcuts must be different",
   "control.start": "Start remote control",
   "control.stop": "Stop remote control",
+  "control.resumePaused": "Resume control",
+  "control.continue": "Continue control",
+  "control.hint.receiverPaused":
+    "The Windows receiver paused input, so injection has stopped. Click Resume input in the Windows tray before continuing control.",
+  "control.hint.resumeReady":
+    "The Windows receiver resumed input. Injection restarts only after you click Continue control.",
   "control.hint.capturing":
     "Capturing local keyboard, mouse, and trackpad input. The local pointer is locked and hidden. Press {release} to release immediately.",
   "control.hint.connectedReady":
@@ -395,6 +411,8 @@ const BACKEND_EN_EXACT: Record<string, string> = {
   "请先完成配对，再连接设备": "Complete pairing before connecting to this device",
   "正在连接设备，请稍候": "Connecting to the device, please wait",
   "尚未连接设备": "No device is connected yet",
+  "接收端已暂停输入，请在 Windows 托盘点击「恢复输入」后再继续控制":
+    "The receiver paused input. Click Resume input in the Windows tray before continuing control",
   "缺少辅助功能或输入监控权限，请在权限面板中授权后重试":
     "Accessibility or Input Monitoring permission is missing. Grant it in the permission panel and try again",
   "连接已断开": "The connection was lost",
@@ -411,6 +429,7 @@ const BACKEND_EN_PREFIX: ReadonlyArray<readonly [string, string]> = [
   ["移除信任失败：", "Failed to remove trusted device: "],
   ["无法连接设备：", "Unable to connect to device: "],
   ["激活远程控制失败：", "Failed to activate remote control: "],
+  ["初始化远程指针失败：", "Failed to initialize remote pointer: "],
   ["保存快捷键配置失败：", "Failed to save shortcut configuration: "],
 ];
 

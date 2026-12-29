@@ -106,9 +106,13 @@ type pendingPairing struct {
 }
 
 type activeSession struct {
-	info             SessionInfo
-	conn             *tls.Conn
-	writeMu          sync.Mutex
+	info    SessionInfo
+	conn    *tls.Conn
+	writeMu sync.Mutex
+	// pauseMu serialises reading acceptInput and writing FramePauseState so
+	// the initial state and concurrent pause/resume changes cannot arrive out
+	// of order on the sender.
+	pauseMu          sync.Mutex
 	controlRequested atomic.Bool
 	lastSeq          uint64
 	gaps             uint64
@@ -677,6 +681,13 @@ func (s *Server) handleSession(conn *tls.Conn, peerFP string, payload []byte) {
 		return
 	}
 
+	// Tell the sender whether local input is currently paused so it never
+	// injects against a paused receiver.
+	if err := s.notifyPause(ses); err != nil {
+		s.log.Warnf("session %s: send pause state: %v", sessionID, err)
+		return
+	}
+
 	// Report this machine's display layout so the sender can map multi-display
 	// coordinates and edge transitions.
 	if s.cfg.Topology != nil {
@@ -762,8 +773,17 @@ func (s *Server) handleSession(conn *tls.Conn, peerFP string, payload []byte) {
 				ses.peerTopology = topo.Clone()
 				ses.info.PeerDisplays = len(topo.Displays)
 			}
+			isActive := s.active == ses
 			s.mu.Unlock()
 			s.log.Infof("session %s: peer reported %d display(s)", sessionID, len(topo.Displays))
+			// Forward updated layouts (monitor hotplug, agent desktop change) to
+			// the sender so sess.Topology() reflects the current layout.
+			if isActive {
+				if err := writeSessionJSON(ses, protocol.FrameDisplayTopology, topo); err != nil {
+					s.log.Warnf("session %s: forward peer topology: %v", sessionID, err)
+					return
+				}
+			}
 		case protocol.FrameClipboard:
 			if clipSyncer == nil {
 				continue
@@ -891,6 +911,28 @@ func (s *Server) SetAcceptInput(accept bool) {
 	if err := s.inj.ReleaseAll(); err != nil {
 		s.log.Warnf("injector release: %v", err)
 	}
+	if active != nil && prev != accept {
+		s.mu.Lock()
+		stillActive := s.active == active
+		s.mu.Unlock()
+		if stillActive {
+			if err := s.notifyPause(active); err != nil {
+				s.log.Warnf("session %s: send pause state: %v", active.info.SessionID, err)
+			}
+		}
+	}
+}
+
+// notifyPause sends the current local pause state to one active session. It
+// must be called without s.mu held; pauseMu keeps the value read and frame
+// write ordered against concurrent pause/resume changes.
+func (s *Server) notifyPause(ses *activeSession) error {
+	ses.pauseMu.Lock()
+	defer ses.pauseMu.Unlock()
+	s.mu.Lock()
+	paused := !s.acceptInput
+	s.mu.Unlock()
+	return writeSessionJSON(ses, protocol.FramePauseState, protocol.PauseState{Paused: paused})
 }
 
 // ApprovePairing resolves a pending pairing request on the receiver side.
@@ -912,6 +954,23 @@ func (s *Server) ApprovePairing(id string, approve bool) error {
 	return nil
 }
 
+// PendingPairings returns a snapshot of pending pairing requests in creation
+// order. It is the only receiver state exposed on the local pairing pipe.
+func (s *Server) PendingPairings() []PairingRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingPairingsLocked()
+}
+
+func (s *Server) pendingPairingsLocked() []PairingRequest {
+	out := make([]PairingRequest, 0, len(s.pending))
+	for _, p := range s.pending {
+		out = append(out, p.req)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
 // Status returns a snapshot for UI and CLI.
 func (s *Server) Status() Status {
 	s.mu.Lock()
@@ -927,11 +986,7 @@ func (s *Server) Status() Status {
 	if s.trust != nil {
 		st.TrustedPeers = len(s.trust.List())
 	}
-	st.Pending = make([]PairingRequest, 0, len(s.pending))
-	for _, p := range s.pending {
-		st.Pending = append(st.Pending, p.req)
-	}
-	sort.Slice(st.Pending, func(i, j int) bool { return st.Pending[i].CreatedAt.Before(st.Pending[j].CreatedAt) })
+	st.Pending = s.pendingPairingsLocked()
 	if s.active != nil {
 		info := s.active.info
 		info.ControlActive = s.active.controlRequested.Load() && s.acceptInput

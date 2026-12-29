@@ -22,6 +22,7 @@ const (
 	keyEventExtended = 0x0001
 	keyEventKeyUp    = 0x0002
 	keyEventScanCode = 0x0008
+	keyEventUnicode  = 0x0004
 
 	mouseEventMove        = 0x0001
 	mouseEventLeftDown    = 0x0002
@@ -293,6 +294,23 @@ func scanKeyFlags(extended, up bool) uint32 {
 // delivers real key messages to the foreground window's IME.
 func (s *winSink) scanKey(scan uint16, extended bool, up bool) error {
 	return sendInputs([]winInput{makeKeyInput(0, scan, scanKeyFlags(extended, up))})
+}
+
+// unicodeKeys injects UTF-16 code units (including surrogate pairs for
+// characters outside the BMP) via KEYEVENTF_UNICODE. It is only used for
+// characters that have neither a physical layout key nor an Alt+numpad code.
+func (s *winSink) unicodeKeys(units []uint16) error {
+	if len(units) == 0 {
+		return nil
+	}
+	inputs := make([]winInput, 0, len(units)*2)
+	for _, u := range units {
+		inputs = append(inputs, makeKeyInput(0, u, keyEventUnicode))
+	}
+	for _, u := range units {
+		inputs = append(inputs, makeKeyInput(0, u, keyEventUnicode|keyEventKeyUp))
+	}
+	return sendInputs(inputs)
 }
 
 // sendInputChunkSize caps the number of INPUT structures in one SendInput call.

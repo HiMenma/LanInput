@@ -37,6 +37,17 @@ Usage:
   lan-input-service ctl allow-pairing on|off  Enable or disable new pairing requests
   (ctl commands require an elevated Administrator prompt because the control pipe is admin-only)
 
+  lan-input-service pair list                 List pending pairing requests and 6-digit codes
+  lan-input-service pair approve <id>         Approve a pending pairing request
+  lan-input-service pair reject <id>          Reject a pending pairing request
+  (pair commands run as the current console user without Administrator rights; the pairing
+   pipe ACL allows only that user and SYSTEM and rejects remote clients. They cannot pause
+   or resume input injection or change pairing acceptance.)
+
+  lan-input-tray.exe                          Tray companion (normal user): status, pairing approval window,
+                                              pause/resume input and allow-pairing switch over the local
+                                              ACL-protected companion pipe \\.\pipe\laninput-companion
+
   lan-input-service interactive [flags]     Foreground receiver for development and testing
       -host 0.0.0.0   -port 42051   -allow-pairing=true   -meta-as-ctrl=true
       -data-dir <dir> -log <file>
@@ -101,6 +112,8 @@ func main() {
 		}
 	case "ctl":
 		err = runCtl(args)
+	case "pair":
+		err = runPair(args)
 	case "interactive":
 		err = runInteractive(args)
 	case "agent":
@@ -187,17 +200,58 @@ func printStatus(st *receiver.Status) {
 	fmt.Printf("           controlActive=%v events=%d lastSeq=%d gaps=%d\n", s.ControlActive, s.EventsInjected, s.LastSeq, s.SequenceGaps)
 }
 
+func runPair(args []string) error {
+	if len(args) == 0 {
+		return errors.New("pair: missing operation (list, approve, reject)")
+	}
+	op := strings.ToLower(args[0])
+	req := service.PairingControlRequest{}
+	switch op {
+	case "list", "pairings":
+		req.Op = "pairings"
+	case "approve", "reject":
+		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+			return fmt.Errorf("pair %s: request id is required", op)
+		}
+		req.Op = op
+		req.ID = args[1]
+	default:
+		return fmt.Errorf("pair: unknown operation %q", args[0])
+	}
+	resp, err := service.SendPairingControl(req, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		return fmt.Errorf("%s failed: %s", op, resp.Error)
+	}
+	if req.Op == "pairings" {
+		printPendingPairings(resp.Pending, "lan-input-service pair")
+	} else if resp.Message != "" {
+		fmt.Println(resp.Message)
+	}
+	return nil
+}
+
 func printPairings(st *receiver.Status) {
-	if st == nil || len(st.Pending) == 0 {
+	if st == nil {
 		fmt.Println("no pending pairing requests")
 		return
 	}
-	for _, p := range st.Pending {
+	printPendingPairings(st.Pending, "lan-input-service ctl")
+}
+
+func printPendingPairings(pending []receiver.PairingRequest, cmdPrefix string) {
+	if len(pending) == 0 {
+		fmt.Println("no pending pairing requests")
+		return
+	}
+	for _, p := range pending {
 		fmt.Printf("request : %s\n  peer  : %s (%s) from %s\n  fp    : %s\n  code  : %s\n  expires: %s\n",
 			p.ID, p.PeerName, p.PeerDeviceID, p.PeerAddr, identity.FormatFingerprint(p.PeerFingerprint), p.Code, p.ExpiresAt.Format(time.RFC3339))
 	}
 	fmt.Println("Compare the code with the code shown on the macOS sender, then run:")
-	fmt.Println("  lan-input-service ctl approve <request-id>   (or: ctl reject <request-id>)")
+	fmt.Printf("  %s approve <request-id>   (or: %s reject <request-id>)\n", cmdPrefix, cmdPrefix)
 }
 
 func runInteractive(args []string) error {

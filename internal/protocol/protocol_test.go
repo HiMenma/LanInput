@@ -19,6 +19,17 @@ func TestFrameRoundTrip(t *testing.T) {
 	if err := WriteFrame(&buf, FramePing, nil); err != nil {
 		t.Fatalf("WriteFrame empty: %v", err)
 	}
+	if FramePauseState != 0x0D {
+		t.Fatalf("FramePauseState = 0x%02x, want 0x0D", byte(FramePauseState))
+	}
+	var pb bytes.Buffer
+	if err := WriteFrame(&pb, FramePauseState, []byte(`{"paused":true}`)); err != nil {
+		t.Fatalf("WriteFrame pause: %v", err)
+	}
+	ptyp, pgot, err := ReadFrame(&pb)
+	if err != nil || ptyp != FramePauseState || string(pgot) != `{"paused":true}` {
+		t.Fatalf("ReadFrame pause = (%v, %q, %v)", ptyp, pgot, err)
+	}
 	typ, got, err := ReadFrame(&buf)
 	if err != nil || typ != FrameControl || !bytes.Equal(got, payload) {
 		t.Fatalf("ReadFrame = (%v, %q, %v)", typ, got, err)

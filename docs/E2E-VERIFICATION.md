@@ -52,11 +52,14 @@ export PATH="/opt/homebrew/bin:$(go env GOPATH)/bin:$PATH"
 mkdir -p build/windows
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
+  -o build/windows/lan-input-tray-amd64.exe ./cmd/lan-input-tray
 
 # 部署前先停服务（需要 win-ai 上的管理员权限）
 ssh win-ai "powershell -NoProfile -Command \"Stop-Service LanInputService\""
 scp build/windows/lan-input-service-amd64.exe win-ai:C:/ProgramData/lan-input-service-new.exe
-ssh win-ai "powershell -NoProfile -Command \"Copy-Item C:\ProgramData\lan-input-service-new.exe 'C:\Program Files\LanInput\lan-input-service.exe' -Force; Start-Service LanInputService; (Get-Service LanInputService).Status\""
+scp build/windows/lan-input-tray-amd64.exe win-ai:C:/ProgramData/lan-input-tray-new.exe
+ssh win-ai "powershell -NoProfile -Command \"Copy-Item C:\ProgramData\lan-input-service-new.exe 'C:\Program Files\LanInput\lan-input-service.exe' -Force; Copy-Item C:\ProgramData\lan-input-tray-new.exe 'C:\Program Files\LanInput\lan-input-tray.exe' -Force; Start-Service LanInputService; (Get-Service LanInputService).Status\""
 
 # macOS 构建发送端
 CGO_ENABLED=1 mygo build
@@ -74,7 +77,8 @@ CGO_ENABLED=1 mygo build
 | Windows 服务 | `C:\ProgramData\LanInput\service.log` | 服务、接收端、配对、会话、agent 监督 |
 | Windows 服务 agent | `C:\ProgramData\LanInput\agent.log` | Session 1 helper 的注入与桌面切换日志 |
 | Windows 服务状态 | `lan-input-service.exe ctl status`（管理员） | 监听、配对开关、暂停状态、当前会话、事件计数、序列缺口 |
-| Windows 待配对 | `lan-input-service.exe ctl pairings`（管理员） | 待批准请求、6 位验证码、来源地址、过期时间 |
+| Windows 待配对 | `lan-input-service.exe pair list`（当前登录用户，无需管理员）或 `ctl pairings`（管理员） | 待批准请求、6 位验证码、来源地址、过期时间 |
+| Windows 托盘伴侣 | `lan-input-tray.exe`（当前登录用户，无需管理员） | 托盘图标提示、受控悬浮横幅、配对审批窗口、连接状态、暂停/恢复与允许配对开关 |
 
 ---
 
@@ -181,17 +185,19 @@ cd "C:\Program Files\LanInput"
 ### B1. 服务模式配对
 
 1. macOS 点 **配对**，记下 6 位验证码。
-2. 立即在 win-ai 管理员 PowerShell 执行：
+2. 立即在 win-ai 用**当前登录用户的普通（非管理员）PowerShell** 执行：
 
 ```powershell
-.\lan-input-service.exe ctl pairings
+.\lan-input-service.exe pair list
 # 对比 code 字段与 macOS 显示的 6 位码
-.\lan-input-service.exe ctl approve <request-id>
+.\lan-input-service.exe pair approve <request-id>
 ```
 
 3. 预期：macOS 自动连接；`service.log` 出现 `pairing request ... code ...; waiting for local approval`、
-   `local decision for pairing ...: true`、`pairing ... approved`；`ctl status` 的 `trustedPeers` 增加。
-4. 也验证 `ctl reject <request-id>` 和 120 秒超时路径。
+   `local decision for pairing ...: true`、`pairing ... approved`；`ctl status` 的 `trustedPeers` 增加；
+   `service.log` 有 `pairing pipe listening for console user sid=...`。
+4. 也验证 `pair reject <request-id>`、120 秒超时路径，以及管理员终端 `ctl pairings` / `ctl approve <request-id>` 仍可用。
+5. 安全边界回归：普通用户执行 `pair pause`/`pair resume` 应被拒绝（`pair` 无此操作）；向配对管道发送 `pause`/`resume`/`allow-pairing`/`status` 应返回 admin-only 错误；`ctl status` 仍需要管理员权限。切换 Windows 控制台用户后，旧用户应无法再连接配对管道。
 
 ### B2. 服务模式输入注入与暂停
 
@@ -202,10 +208,13 @@ cd "C:\Program Files\LanInput"
 .\lan-input-service.exe ctl pause
 ```
 
-3. 预期：`ctl status` 显示 `acceptInput=false`、`controlActive=false`；`service.log` 出现
-   `input acceptance set to false`；Windows 端已按下的键/鼠标被释放；此后发送的输入不再注入。
-4. 执行 `.\lan-input-service.exe ctl resume`：`acceptInput=true`，但发送端**必须再次点开始远程控制**才会注入
-   （`session ... control active=true` 再次出现）；`service.log` 出现 `session ... requested control while input is paused; ignoring` 说明暂停期间请求被忽略。
+3. 预期：`ctl status` 显示 `acceptInput=false`、`controlActive=false`；`service.log` 出现 `input acceptance set to false`；
+   `sender.log` 出现 `receiver paused input; stopping local injection`；Windows 端已按下的键/鼠标被释放；
+   **Mac 端立即停止捕获并弹出本地光标，控制台显示「已暂停」与禁用的「恢复控制」按钮**；此后输入不再注入。
+4. 执行 `.\lan-input-service.exe ctl resume`（或托盘伴侣点击「恢复输入」）：`acceptInput=true`，Mac 端按钮变为可点击的
+   **「继续控制」**，但**不会自动恢复注入**（`service.log` 不出现新的 `control active=true`）；
+   点击「继续控制」（或按切换热键）确认后才重新捕获并注入（`session ... control active=true` 再次出现）；
+   暂停期间尝试 `StartControl` 会被拒绝并提示在 Windows 托盘恢复输入。
 5. `ctl status` 应显示 `events=... lastSeq=... gaps=0`（`gaps` 非 0 时 `service.log` 有 `sequence gap` 告警）。
 
 ### B3. 服务模式下的心跳与重连
@@ -233,6 +242,38 @@ cd "C:\Program Files\LanInput"
 - 交互模式做同样操作应失败（属预期）。
 - `Ctrl+Alt+Delete` 始终不支持（属预期）。
 
+### B5. 托盘伴侣与配对审批界面（【需人工验证】）
+
+1. 用**当前登录用户的普通（非管理员）PowerShell** 启动 `.\lan-input-tray.exe`：
+   - 预期：系统托盘出现 LanInput 图标，提示为「LanInput 接收端 · 未连接」；`service.log` 出现
+     `companion pipe listening for console user sid=...`。
+2. macOS 点 **配对**：托盘提示变为「… · 待配对 1」；右键托盘图标选择「打开配对审批窗口」，
+   窗口列出请求、6 位验证码、来源地址、设备指纹与剩余有效期；选中后点「批准」，Mac 端应自动连接，
+   托盘提示变为「LanInput 接收端 · 已连接 <设备名>」。也可验证「拒绝」、窗口关闭后隐藏到托盘、
+   托盘菜单与窗口按钮保持一致。
+3. macOS 点 **开始远程控制**：窗口状态显示「当前会话：<设备名>（控制中）」，托盘提示「正在被 <设备名> 控制」，
+   屏幕顶部居中显示悬浮横幅「正在被远程控制 / 控制端：<设备名> · 右键托盘图标可暂停输入」并弹出一次托盘气泡；
+   横幅不抢焦点、鼠标点击穿透到下方窗口，控制期间键盘与鼠标注入仍正常作用于当前前台窗口。
+4. 在窗口点击「暂停输入」（或托盘菜单）：`ctl status` 显示 `acceptInput=false`，托盘提示变为「已暂停输入」，
+   悬浮横幅与气泡在 1 秒内消失，已按住的键释放；**Mac 端同步显示「已暂停」和禁用的「恢复控制」按钮并停止注入**。
+   点击「恢复输入」后 `acceptInput=true`，Mac 端按钮变为可点击的「继续控制」但不自动恢复注入；点击「继续控制」后
+   重新开始控制，Windows 受控横幅再次出现；直接断开 Mac 端连接（或停止服务）时横幅同样在 1 秒内消失。
+5. 点击「允许新配对：开/关」：`ctl status` 的 `allowPairing` 随之变化，与 `ctl allow-pairing on|off` 行为一致。
+6. 安全边界回归：普通用户无法连接 `\\.\pipe\laninput-control`，`ctl` 仍需要管理员；普通用户无法连接
+   `\\.\pipe\laninput-agent`；切换 Windows 控制台用户后，旧用户的托盘伴侣无法再连接伴随管道，新用户启动的
+   托盘伴侣正常工作。`service.log` 中 `companion control: ...` 记录每次操作。
+
+**2026-12-30 真机验证记录（win-ai 服务模式，实际执行）**
+
+- 环境：`win-ai`（192.168.2.106），服务模式 `LanInputService` 运行中，主显示器 3840×2160（175% 缩放）；Mac 端已配对身份 `46bb981a8effe9fd`；托盘伴侣以当前控制台用户（Session 1）运行。
+- 启动控制（Mac 发送端会话 `beea0df236dfce34` 发送 `Control{active:true}`）：≤1 秒内悬浮横幅出现，窗口类 `LanInputControlIndicatorWindow`，物理矩形 `[1430,28,2410,140]`（逻辑 560×64，主屏顶部居中），扩展样式 `0x080800A8`（`WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE`）；截图中显示「正在被远程控制 / 控制端：MenmaProdebijibendiannao.local · 右键托盘图标可暂停输入」，控制开始时托盘气泡显示「正在被远程控制」。
+- 注入不被干扰：横幅显示期间，前台窗口保持为验证用目标窗口（`LanInputVerifyTarget`）不变；`WindowFromPoint` 在横幅中心 `(1920,84)` 返回下方目标窗口的编辑控件；Mac 端注入文本 `BannerOK-123` 完整到达目标窗口（`target.text=BannerOK-123`），在横幅中心注入的鼠标左键点击到达下方编辑控件（`boxmouse:1087,15:Left`）；`ctl status` 显示 `controlActive=true`、`eventsInjected` 增加 4、`gaps=0`。
+- 暂停：执行 `ctl pause` 后 `acceptInput=false`、`controlActive=false`，≤1 秒内 `IsWindowVisible=false`，截图中横幅消失；前台窗口保持不变。
+- 恢复：执行 `ctl resume` 后 `acceptInput=true`、`controlActive=false`，横幅保持隐藏（发送端未重新激活控制）；Mac 发送端重新发送 `Control{active:true}` 后横幅再次出现。
+- 断开：关闭 Mac 发送端会话后 `ctl status` 显示 `session : none`，≤1 秒内横幅隐藏。
+- 另用真实 Mac LanInput 应用发起控制会话 `78310cb936605d82` 验证：横幅出现且位于顶部居中，`WindowFromPoint` 在横幅中心返回下方 Chrome 窗口，鼠标点击穿透到 Chrome；退出 Mac 应用后会话断开，横幅消失。
+- 结论：通过。安全桌面（Winlogon）期间横幅位于 Default 桌面、不会出现在安全桌面上（见 ARCHITECTURE 4.6），本次未在锁屏场景重复验证。
+
 ---
 
 ## 5. 本次代码改动的日志检查点速查
@@ -255,6 +296,8 @@ cd "C:\Program Files\LanInput"
 | 序列缺口 | 接收端 | `session <id> sequence gap: expected <seq>, got <seq> (<n> missing)` |
 | 注入失败（3 秒节流） | 接收端 / agent | `session <id> inject failed: ...` / `agent: inject failed: ...` |
 | 注入器激活失败（如 helper 未连接） | 接收端 | `session <id>: injector set active true: ...`（此时 `ctl status` 的 `controlActive` 保持 `false`，不会注入） |
+| 接收端暂停注入 | 接收端 / 发送端 | `input acceptance set to false`（接收端） / `receiver paused input; stopping local injection`（发送端 `sender.log`） |
+| 接收端恢复输入 | 发送端 | `receiver resumed input; waiting for user confirmation before controlling again`（确认前不会重新注入） |
 | 服务配置 | 服务 | `config: allowPairing=... acceptOnStart=... heartbeat=<ms>ms metaAsCtrl=...` |
 | 交互模式数据目录提示 | 交互模式 | `interactive data dir differs from the service (...)` |
 
@@ -279,6 +322,10 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...   # 通过
 - `internal/receiver/server_test.go`：发送端静默后接收端按心跳超时断开会话、写日志并 `ReleaseAll`；握手卡住时 `Close` 能立即返回。
 - `internal/sender/integration_test.go`：配对超时（接收端未批准）返回明确原因、不写信任、清理 pending；注入器激活失败时 `ControlActive` 保持 false 且不注入，helper 恢复后重新激活成功。
 - `controller_test.go`：重连退避表（0.5s→1s→2s→4s→5s 封顶）、致命错误分类、断线后自动重连恢复（含重连日志）。
+- `internal/companion/state_test.go`：受控提示仅在 `running && acceptInput && session.controlActive` 时可见，暂停、释放控制、断开、服务停止或失去状态快照时隐藏；提示包含控制端名称与暂停说明。
+- `internal/protocol/protocol_test.go`：`FramePauseState`（`0x0D`）帧编码/解码。
+- `internal/sender/integration_test.go`：会话建立时立即收到初始暂停状态、暂停/恢复通知顺序与 `Session.Paused()` 一致性、暂停期间 `Control{active:true}` 仍被忽略且恢复后需重新激活。
+- `controller_test.go`（`TestControllerReceiverPauseRequiresConfirmation`）：接收端 `SetAcceptInput(false)` 触发 Mac 停止捕获并置 `ReceiverPaused`/`ResumeRequired`，暂停期间拒绝 `StartControl`，`SetAcceptInput(true)` 后保持 `ResumeRequired` 不自动恢复，断开连接后清除暂停标记。
 
 **未覆盖（必须真机人工验证）**：真实 macOS CGEventTap 捕获、真实 Windows `SendInput` 注入、
 Windows 服务 Session 0/1 helper、锁屏/UAC 安全桌面、win-ai 服务/交互模式切换。
@@ -297,4 +344,5 @@ Windows 服务 Session 0/1 helper、锁屏/UAC 安全桌面、win-ai 服务/交�
 | B2 服务模式输入注入/pause/resume | 未验证 | | | |
 | B3 服务模式心跳/重连/自定义心跳 | 未验证 | | | |
 | B4 服务模式安全桌面 | 未验证 | | | |
+| B5 托盘伴侣受控悬浮提示 | 通过 | 横幅出现/暂停隐藏/重新控制显示/断开隐藏；exStyle=0x080800A8；WindowFromPoint 在横幅中心返回下方编辑控件；注入文本与点击到达目标窗口（见 B5 2026-12-30 记录） | 2026-12-30 | Claude |
 | 服务 ↔ 交互切换后重新配对 | 未验证 | | | |

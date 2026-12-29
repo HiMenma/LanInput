@@ -46,6 +46,10 @@ const (
 	hotkeyDebounce = 400 * time.Millisecond
 )
 
+// receiverPausedMessage explains why control cannot start while the receiver
+// has paused local input. The Windows tray (or ctl resume) must resume first.
+const receiverPausedMessage = "接收端已暂停输入，请在 Windows 托盘点击「恢复输入」后再继续控制"
+
 // EventStatusName is the broadcast event name used by the frontend.
 const EventStatusName = "status"
 
@@ -87,6 +91,12 @@ type ConnectionView struct {
 	EventsSent    uint64  `json:"eventsSent"`
 	EventsDropped uint64  `json:"eventsDropped"`
 	LastError     string  `json:"lastError"`
+	// ReceiverPaused is true while the receiver reports its local input as
+	// paused (Windows tray/ctl pause). Injection stops immediately.
+	ReceiverPaused bool `json:"receiverPaused"`
+	// ResumeRequired is set when the receiver pauses input and stays true
+	// after it resumes, until the user explicitly confirms continuing control.
+	ResumeRequired bool `json:"resumeRequired"`
 }
 
 // PairingView is the in-flight pairing prompt with the 6-digit SAS.
@@ -897,6 +907,12 @@ func (c *Controller) runConnection(ctx context.Context, target sender.Target, ke
 		c.mu.Unlock()
 		c.emit()
 		c.log.Infof("connected to %q at %s (session %s)", target.Name, target.Endpoint, sess.SessionID())
+		// The receiver sends its pause state right after SessionAccept; apply
+		// it even if the frame arrived before the handler was installed.
+		sess.SetPauseHandler(func(paused bool) { c.onReceiverPause(sess, paused) })
+		if sess.Paused() {
+			c.onReceiverPause(sess, true)
+		}
 		if err := c.store.Touch(target.Fingerprint, target.Name, target.Endpoint, time.Now()); err != nil {
 			c.log.Warnf("update peer endpoint: %v", err)
 		}
@@ -916,6 +932,7 @@ func (c *Controller) runConnection(ctx context.Context, target sender.Target, ke
 			return
 		case <-sess.Done():
 			sessCancel()
+			sess.SetPauseHandler(nil)
 			c.stopControlForSession(sess)
 			c.mu.Lock()
 			if c.connDone == done && c.sess == sess {
@@ -923,6 +940,8 @@ func (c *Controller) runConnection(ctx context.Context, target sender.Target, ke
 				c.conn.State = "reconnecting"
 				c.conn.SessionID = ""
 				c.conn.LatencyMs = 0
+				c.conn.ReceiverPaused = false
+				c.conn.ResumeRequired = false
 				err := sess.Err()
 				if err == nil {
 					err = errors.New("session closed")
@@ -1013,6 +1032,13 @@ func (c *Controller) StartControl() error {
 	if c.capturing {
 		c.mu.Unlock()
 		return nil
+	}
+	if c.conn.ReceiverPaused || sess.Paused() {
+		c.conn.ReceiverPaused = true
+		c.conn.ResumeRequired = true
+		c.mu.Unlock()
+		c.emit()
+		return errors.New(receiverPausedMessage)
 	}
 	c.mu.Unlock()
 
@@ -1126,12 +1152,26 @@ func (c *Controller) StartControl() error {
 		pumpCancel()
 		return errors.New("连接已断开")
 	}
+	// The receiver may have paused while capture was starting. Check under
+	// c.mu so the pause notification cannot be missed; the receiver ignores
+	// Control{active:true} while paused.
+	if c.conn.ReceiverPaused || sess.Paused() {
+		c.conn.ReceiverPaused = true
+		c.conn.ResumeRequired = true
+		c.mu.Unlock()
+		tap.Stop()
+		_ = sess.SetActive(false)
+		pumpCancel()
+		c.emit()
+		return errors.New(receiverPausedMessage)
+	}
 	c.capturing = true
 	c.activeSess = sess
 	c.inputCh = ch
 	c.pumpCancel = pumpCancel
 	c.tap = tap
 	c.conn.State = "controlling"
+	c.conn.ResumeRequired = false
 	c.lastError = ""
 	c.mu.Unlock()
 	c.emit()
@@ -1164,6 +1204,61 @@ func (c *Controller) stopControlForSession(sess *sender.Session) {
 	}
 }
 
+// onReceiverPause applies a pause state notification from the receiver. While
+// paused the local capture is stopped immediately (the receiver already
+// released all held keys). When the receiver resumes, ResumeRequired stays set
+// until the user explicitly confirms continuing control, so injection never
+// restarts on its own.
+func (c *Controller) onReceiverPause(sess *sender.Session, paused bool) {
+	c.mu.Lock()
+	if c.sess != sess {
+		c.mu.Unlock()
+		return
+	}
+	prevPaused := c.conn.ReceiverPaused
+	prevResume := c.conn.ResumeRequired
+	c.conn.ReceiverPaused = paused
+	if paused {
+		c.conn.ResumeRequired = true
+	}
+	controlling := c.capturing
+	changed := prevPaused != c.conn.ReceiverPaused || prevResume != c.conn.ResumeRequired
+	c.mu.Unlock()
+
+	if !changed && !paused {
+		return
+	}
+	if paused {
+		if prevPaused != paused {
+			c.log.Warnf("receiver paused input; stopping local injection")
+		}
+		if controlling {
+			go c.stopControlForPause(sess)
+		}
+	} else if prevPaused {
+		c.log.Infof("receiver resumed input; waiting for user confirmation before controlling again")
+	}
+	if changed {
+		c.emit()
+	}
+}
+
+// stopControlForPause stops an active capture after the receiver paused input.
+// It does not send Control{active:false}: the receiver already deactivated the
+// injector and released all held keys when it paused.
+func (c *Controller) stopControlForPause(sess *sender.Session) {
+	c.controlMu.Lock()
+	defer c.controlMu.Unlock()
+	c.mu.Lock()
+	same := c.sess == sess
+	controlling := c.capturing || c.activeSess == sess
+	c.mu.Unlock()
+	if !same || !controlling {
+		return
+	}
+	_ = c.stopControlLocked(false)
+}
+
 func (c *Controller) stopControlLocked(deactivate bool) error {
 	c.mu.Lock()
 	tap := c.tap
@@ -1182,11 +1277,13 @@ func (c *Controller) stopControlLocked(deactivate bool) error {
 	deviceName := c.conn.DeviceName
 	c.mu.Unlock()
 
-	if tap != nil {
-		tap.Stop()
-	}
+	// Cancel the pump before stopping the tap so no queued events are sent to
+	// the receiver while tap.Stop blocks waiting for the tap runloop to exit.
 	if pumpCancel != nil {
 		pumpCancel()
+	}
+	if tap != nil {
+		tap.Stop()
 	}
 	if ch != nil {
 		for draining := true; draining; {
@@ -1260,13 +1357,16 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 								stopOnError("edge switch activate remote control: %v", err)
 								return
 							}
-							suppress.Store(true)
-							tap.SetPassThrough(false)
-							tap.LockCursor()
+							// Position the remote cursor at the entry point before
+							// suppressing local input so queued clicks/keys do not
+							// land at the remote cursor's stale position.
 							if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindMouseMoveAbs, X: float32(res.RemoteX), Y: float32(res.RemoteY)}); err != nil {
 								stopOnError("send absolute pointer entry: %v", err)
 								return
 							}
+							suppress.Store(true)
+							tap.SetPassThrough(false)
+							tap.LockCursor()
 							c.eventsSent.Add(1)
 							c.log.Infof("edge switch local -> remote (x=%.3f y=%.3f)", res.RemoteX, res.RemoteY)
 						}
@@ -1278,13 +1378,16 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 				if ev.Kind == protocol.KindMouseMove {
 					res := ms.MoveRemote(float64(ev.X), float64(ev.Y))
 					if res.Transition != nil {
+						// Release local pass-through before unlocking/warping the
+						// cursor so events delivered during the switch are handled
+						// locally rather than suppressed and then dropped by pump.
+						suppress.Store(false)
+						tap.SetPassThrough(true)
 						if err := sess.SetActive(false); err != nil {
 							c.log.Warnf("edge switch release remote input: %v", err)
 						}
 						tap.UnlockCursor()
 						capture.WarpCursor(res.Transition.LocalX, res.Transition.LocalY)
-						suppress.Store(false)
-						tap.SetPassThrough(true)
 						c.log.Infof("edge switch remote -> local (x=%.0f y=%.0f)", res.Transition.LocalX, res.Transition.LocalY)
 						continue
 					}

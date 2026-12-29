@@ -103,6 +103,7 @@ type ReadoutState =
   | "connecting"
   | "connected"
   | "controlling"
+  | "paused"
   | "reconnecting"
   | "error";
 
@@ -122,6 +123,7 @@ const CONN_PRESENTATION: Record<
     tag: "CAPTURING",
     lamp: "LIVE",
   },
+  paused: { stampKey: "conn.stamp.paused", tag: "PAUSED", lamp: "HOLD" },
   reconnecting: {
     stampKey: "conn.stamp.reconnecting",
     tag: "RETRY",
@@ -135,6 +137,7 @@ const CONN_STATE_LABEL_KEY: Record<ReadoutState, MessageKey> = {
   connecting: "conn.label.connecting",
   connected: "conn.label.connected",
   controlling: "conn.label.controlling",
+  paused: "conn.label.paused",
   reconnecting: "conn.label.reconnecting",
   error: "conn.label.error",
 };
@@ -348,6 +351,19 @@ function normalizeConnState(raw: string): ReadoutState {
   }
 }
 
+// The receiver can pause input at any time; present that as its own readout
+// state even before the capture stop has finished unwinding.
+function effectiveConnState(s: AppState): ReadoutState {
+  const cs = normalizeConnState(s.connection.state);
+  if (
+    s.connection.receiverPaused &&
+    (cs === "connected" || cs === "controlling")
+  ) {
+    return "paused";
+  }
+  return cs;
+}
+
 function activeConnection(s: AppState): boolean {
   return s.connection.state !== "disconnected";
 }
@@ -373,8 +389,8 @@ function effectiveDevice(s: AppState): DeviceView | null {
   return s.devices.find((d) => d.key === selectedKey) ?? null;
 }
 
-function connStateLabel(raw: string): string {
-  return t(CONN_STATE_LABEL_KEY[normalizeConnState(raw)]);
+function connStateLabel(cs: ReadoutState): string {
+  return t(CONN_STATE_LABEL_KEY[cs]);
 }
 
 function render(): void {
@@ -586,7 +602,7 @@ function buildDeviceRow(
   }
   if (isActive) {
     title.append(
-      makeEl("span", "tag tag-accent", connStateLabel(s.connection.state)),
+      makeEl("span", "tag tag-accent", connStateLabel(effectiveConnState(s))),
     );
   }
 
@@ -768,7 +784,7 @@ function setControlButton(
 
 function renderConsole(s: AppState, eff: DeviceView | null): void {
   const conn = s.connection;
-  const cs = normalizeConnState(conn.state);
+  const cs = effectiveConnState(s);
   const pres = CONN_PRESENTATION[cs];
   const active = cs !== "disconnected";
 
@@ -812,7 +828,8 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
   dom.readoutError.textContent = errorLine;
 
   const hasSession =
-    Boolean(conn.sessionId) && (cs === "connected" || cs === "controlling");
+    Boolean(conn.sessionId) &&
+    (cs === "connected" || cs === "controlling" || cs === "paused");
   dom.metricLatency.textContent = hasSession
     ? formatLatency(conn.latencyMs)
     : "--";
@@ -836,6 +853,41 @@ function renderConsole(s: AppState, eff: DeviceView | null): void {
         void run(() => Controller.stopControl());
       },
     );
+  } else if (cs === "paused") {
+    // The receiver paused local input: injection is stopped and the button
+    // stays disabled until the Windows side resumes input locally.
+    setControlButton(
+      t("control.resumePaused"),
+      "btn-primary",
+      true,
+      t("control.hint.receiverPaused"),
+      false,
+      null,
+    );
+  } else if (cs === "connected" && conn.resumeRequired) {
+    // The receiver resumed; the user must explicitly confirm before injection
+    // restarts.
+    if (s.permissions.ready) {
+      setControlButton(
+        t("control.continue"),
+        "btn-primary",
+        false,
+        t("control.hint.resumeReady"),
+        false,
+        () => {
+          void run(() => Controller.startControl());
+        },
+      );
+    } else {
+      setControlButton(
+        t("control.continue"),
+        "btn-primary",
+        true,
+        t("control.hint.needPermissions"),
+        false,
+        null,
+      );
+    }
   } else if (cs === "connected") {
     const targetName =
       localizeDeviceName(conn.deviceName) ||

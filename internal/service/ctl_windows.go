@@ -5,6 +5,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/Microsoft/go-winio"
@@ -24,24 +25,33 @@ func SendControl(req ControlRequest, timeout time.Duration) (ControlResponse, er
 	if err != nil {
 		return resp, fmt.Errorf("connect control pipe (run as Administrator; is the LanInput service running?): %w", err)
 	}
+	if err := exchangePipeFrame(conn, req, &resp, timeout); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// exchangePipeFrame writes one FrameControl JSON request on conn, reads the
+// FrameControl JSON reply into resp and closes conn.
+func exchangePipeFrame(conn net.Conn, req, resp any, timeout time.Duration) error {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	payload, err := json.Marshal(req)
 	if err != nil {
-		return resp, err
+		return err
 	}
 	if err := protocol.WriteFrame(conn, protocol.FrameControl, payload); err != nil {
-		return resp, fmt.Errorf("write control request: %w", err)
+		return fmt.Errorf("write pipe request: %w", err)
 	}
 	typ, reply, err := protocol.ReadFrame(conn)
 	if err != nil {
-		return resp, fmt.Errorf("read control reply: %w", err)
+		return fmt.Errorf("read pipe reply: %w", err)
 	}
 	if typ != protocol.FrameControl {
-		return resp, fmt.Errorf("unexpected control reply frame 0x%02x", byte(typ))
+		return fmt.Errorf("unexpected pipe reply frame 0x%02x", byte(typ))
 	}
-	if err := json.Unmarshal(reply, &resp); err != nil {
-		return resp, fmt.Errorf("decode control reply: %w", err)
+	if err := json.Unmarshal(reply, resp); err != nil {
+		return fmt.Errorf("decode pipe reply: %w", err)
 	}
-	return resp, nil
+	return nil
 }

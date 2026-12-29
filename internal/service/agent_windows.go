@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
+	"sync"
 	"time"
 
 	"github.com/Microsoft/go-winio"
@@ -68,6 +70,17 @@ func RunAgent(pipeName, token, logPath string, metaAsCtrl bool) error {
 	}
 	defer conn.Close()
 
+	// Clipboard polling runs on its own goroutine alongside topology updates,
+	// so every write to the pipe must hold writeMu and carry a write deadline
+	// (otherwise two concurrent frames can interleave on a full pipe buffer).
+	var writeMu sync.Mutex
+	writeFrame := func(typ protocol.FrameType, payload []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		return protocol.WriteFrame(conn, typ, payload)
+	}
+
 	initPayload, err := json.Marshal(AgentInit{
 		Token:     token,
 		SessionID: sid,
@@ -76,22 +89,41 @@ func RunAgent(pipeName, token, logPath string, metaAsCtrl bool) error {
 	if err != nil {
 		return err
 	}
-	if err := protocol.WriteFrame(conn, FrameAgentInit, initPayload); err != nil {
+	if err := writeFrame(FrameAgentInit, initPayload); err != nil {
 		return fmt.Errorf("send agent init: %w", err)
 	}
 	log.Infof("agent authenticated with service")
 
-	// Report the interactive session's display layout so the service can
-	// forward it to the sender for multi-display coordinate mapping.
-	if topo := wininject.Topology(); len(topo.Displays) > 0 && topo.Validate() == nil {
-		if payload, err := json.Marshal(topo); err == nil {
-			if err := protocol.WriteFrame(conn, protocol.FrameDisplayTopology, payload); err != nil {
-				log.Warnf("agent: send display topology: %v", err)
-			} else {
-				log.Infof("agent: reported %d display(s)", len(topo.Displays))
+	// Periodically report the display layout from the injector's worker thread
+	// after switching that thread onto the current input desktop. A helper
+	// launched on winsta0\Winlogon would otherwise enumerate an empty or stale
+	// monitor list once and never report again after the user logs in.
+	agentCtx, agentCancel := context.WithCancel(context.Background())
+	defer agentCancel()
+	go func() {
+		var last protocol.DisplayTopology
+		hasLast := false
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			if topo, err := inj.DesktopTopology(); err == nil && len(topo.Displays) > 0 && topo.Validate() == nil {
+				if !hasLast || !reflect.DeepEqual(last, topo) {
+					if payload, err := json.Marshal(topo); err == nil {
+						if err := writeFrame(protocol.FrameDisplayTopology, payload); err == nil {
+							last = topo
+							hasLast = true
+							log.Infof("agent: reported %d display(s)", len(topo.Displays))
+						}
+					}
+				}
+			}
+			select {
+			case <-agentCtx.Done():
+				return
+			case <-ticker.C:
 			}
 		}
-	}
+	}()
 
 	var lastWarn time.Time
 	warn := func(format string, args ...any) {
@@ -109,7 +141,7 @@ func RunAgent(pipeName, token, logPath string, metaAsCtrl bool) error {
 		if err != nil {
 			return err
 		}
-		return protocol.WriteFrame(conn, protocol.FrameClipboard, payload)
+		return writeFrame(protocol.FrameClipboard, payload)
 	}, warn)
 	clipCtx, clipCancel := context.WithCancel(context.Background())
 	defer clipCancel()

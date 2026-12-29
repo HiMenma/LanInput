@@ -104,6 +104,17 @@ func Displays() []protocol.Display {
 	return out
 }
 
+// activeDisplayCount returns CGGetActiveDisplayList's display count, or -1 when
+// the Quartz call itself fails. It returns 0 on a sleeping display or headless
+// session even though a physical panel may still be attached.
+func activeDisplayCount() int {
+	var count C.uint32_t
+	if C.CGGetActiveDisplayList(32, nil, &count) != C.kCGErrorSuccess {
+		return -1
+	}
+	return int(count)
+}
+
 // CursorLocation returns the pointer position in global display coordinates.
 // ok is false when macOS did not provide a location.
 func CursorLocation() (x, y float64, ok bool) {

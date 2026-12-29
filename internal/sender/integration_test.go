@@ -262,7 +262,27 @@ func TestPairTrustAndInputSession(t *testing.T) {
 
 	// Local pause kills input immediately and releases held keys. After resume,
 	// the sender must re-activate control.
+	var pauseEvents []bool
+	var pauseMu sync.Mutex
+	pauseCh := make(chan bool, 8)
+	sess.SetPauseHandler(func(paused bool) {
+		pauseMu.Lock()
+		pauseEvents = append(pauseEvents, paused)
+		pauseMu.Unlock()
+		pauseCh <- paused
+	})
+	if sess.Paused() {
+		t.Fatal("initial sess.Paused() = true, want false")
+	}
 	srv.SetAcceptInput(false)
+	select {
+	case paused := <-pauseCh:
+		if !paused || !sess.Paused() {
+			t.Fatalf("pause notification = %v, sess.Paused() = %v", paused, sess.Paused())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sender did not receive pause notification")
+	}
 	if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyB), Text: "b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +293,28 @@ func TestPairTrustAndInputSession(t *testing.T) {
 	if st := srv.Status(); st.AcceptInput || st.Session == nil || st.Session.ControlActive {
 		t.Fatalf("pause status = %+v", st)
 	}
+	// Even if the sender asks to activate while paused, the receiver ignores it.
+	if err := sess.SetActive(true); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if st := srv.Status(); st.Session == nil || st.Session.ControlActive {
+		t.Fatalf("control became active while paused: %+v", st.Session)
+	}
 	srv.SetAcceptInput(true)
+	select {
+	case paused := <-pauseCh:
+		if paused || sess.Paused() {
+			t.Fatalf("resume notification = %v, sess.Paused() = %v", paused, sess.Paused())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sender did not receive resume notification")
+	}
+	pauseMu.Lock()
+	if len(pauseEvents) < 2 || pauseEvents[len(pauseEvents)-2] != true || pauseEvents[len(pauseEvents)-1] != false {
+		t.Fatalf("pause event sequence = %v", pauseEvents)
+	}
+	pauseMu.Unlock()
 	if err := sess.SendInput(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyB), Text: "b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -317,6 +358,56 @@ func TestPairTrustAndInputSession(t *testing.T) {
 		_, active, releases, _ := rec.snapshot()
 		return srv.Status().Session == nil && !active && releases >= 2
 	})
+}
+
+// TestInitialPauseStateReportedToNewSession verifies a session established
+// while the receiver is already paused immediately learns about the pause.
+func TestInitialPauseStateReportedToNewSession(t *testing.T) {
+	srv, serverTrust, _, serverID, endpoint := newTestServer(t, false)
+	senderID, err := identity.Generate("Paused At Start Mac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serverTrust.Add(trust.Peer{Fingerprint: senderID.Fingerprint(), Name: "Paused At Start Mac", Role: protocol.RoleSender}); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetAcceptInput(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sess, err := sender.Dial(ctx, senderID, sender.Target{Endpoint: endpoint, Fingerprint: serverID.Fingerprint()}, logging.NewMemory(nil))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer sess.Close()
+
+	notifyCh := make(chan bool, 1)
+	sess.SetPauseHandler(func(paused bool) {
+		select {
+		case notifyCh <- paused:
+		default:
+		}
+	})
+	// The initial FramePauseState was sent right after SessionAccept; it is
+	// either still in flight (handler fires) or already applied (Paused()==true).
+	waitFor(t, "initial paused state", 2*time.Second, func() bool {
+		if sess.Paused() {
+			select {
+			case v := <-notifyCh:
+				return v
+			default:
+				return true
+			}
+		}
+		select {
+		case v := <-notifyCh:
+			return v
+		default:
+			return false
+		}
+	})
+	if !sess.Paused() {
+		t.Fatal("sess.Paused() should be true after initial pause frame")
+	}
 }
 
 func TestPairingRejections(t *testing.T) {

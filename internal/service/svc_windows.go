@@ -221,6 +221,20 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 	}()
 
+	// Local pairing pipe: per-user ACL for the active console user so pairing
+	// can be approved without Administrator rights. It only exposes pairing
+	// operations; input injection controls stay on the admin control pipe.
+	pairCh := newPairingChannel(srv, log)
+	defer pairCh.Close()
+	pairCh.Reconcile()
+
+	// Local companion pipe: per-user ACL for the Windows tray companion. It
+	// exposes status, pairing approval and the user-facing pause/resume and
+	// allow-pairing switches without granting admin control pipe access.
+	compCh := newCompanionChannel(srv, log)
+	defer compCh.Close()
+	compCh.Reconcile()
+
 	// mDNS advertisement so the macOS sender discovers this machine. Failures
 	// to join multicast are logged by discovery and are not fatal.
 	disc := discovery.Start(ctx, discovery.Options{
@@ -245,6 +259,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			return nil
 		case <-ticker.C:
 			s.supervise()
+			pairCh.Reconcile()
+			compCh.Reconcile()
 		}
 	}
 }
@@ -340,7 +356,8 @@ func (s *Supervisor) supervise() {
 }
 
 // enableServicePrivileges enables the privileges the supervisor needs to
-// duplicate the winlogon token and start a process in the console session.
+// duplicate the winlogon token, start a process in the console session and
+// query the active console user's token for the pairing pipe ACL.
 func enableServicePrivileges(log *logging.Logger) {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok); err != nil {
@@ -348,7 +365,7 @@ func enableServicePrivileges(log *logging.Logger) {
 		return
 	}
 	defer tok.Close()
-	for _, name := range []string{"SeDebugPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege"} {
+	for _, name := range []string{"SeDebugPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege", "SeTcbPrivilege"} {
 		luid, err := lookupPrivilege(name)
 		if err != nil {
 			log.Warnf("privilege %s: %v", name, err)

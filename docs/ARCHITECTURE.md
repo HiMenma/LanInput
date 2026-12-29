@@ -98,6 +98,8 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 │     ├─ receiver.Server (TLS 监听、配对、信任列表、心跳)                      │
 │     ├─ mDNS 注册                                                            │
 │     ├─ 控制命名管道 \\.\pipe\laninput-control (管理员) → ctl 命令行          │
+│     ├─ 配对命名管道 \\.\pipe\laninput-pairing (仅活动控制台用户) → pair CLI  │
+│     ├─ 伴随控制管道 \\.\pipe\laninput-companion (仅活动控制台用户) → 托盘伴侣 │
 │     └─ session supervisor                                                   │
 │           └─ 在活动控制台会话创建 SYSTEM 助手进程                             │
 │                lan-input-service.exe agent --pipe ... --token ...            │
@@ -127,9 +129,11 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 | `internal/sender` | 发起配对、拨号（证书固定）、心跳、延迟统计、事件发送、读循环与断开通知。 |
 | `internal/wininject` | Windows 注入器：独立锁定线程、桌面切换、`SendInput`、键位映射、修饰键引用计数、鼠标/滚轮累积、绝对坐标映射（`MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`）、显示器枚举、释放全部按键。 |
 | `internal/multiscreen` | 多屏坐标映射与跨屏边缘切换状态机：按双方显示器拓扑计算边界、进入/返回边缘与归一化绝对坐标；单屏配置保持禁用。 |
-| `internal/service` | Windows 服务安装/卸载、会话监督、助手启动器、命名管道 IPC（控制通道 + 会话输入通道）。 |
+| `internal/service` | Windows 服务安装/卸载、会话监督、助手启动器、命名管道 IPC（管理控制通道 + 会话输入通道 + 按活动控制台用户 ACL 保护的本地配对通道与伴随控制通道）。 |
 | 根目录 `main.go` / `controller.go` | MyGo 应用入口（含托盘菜单与全局热键）与绑定服务，仅构建 macOS 发送端（`//go:build darwin`）；`main_other.go` 为其他平台的占位入口。 |
-| `cmd/lan-input-service` | Windows 服务、助手 agent、管理 CLI（`install`/`uninstall`/`start`/`stop`/`ctl`）以及前台交互测试模式 `interactive`。 |
+| `cmd/lan-input-service` | Windows 服务、助手 agent、管理 CLI（`install`/`uninstall`/`start`/`stop`/`ctl`）、免管理员配对 CLI（`pair`）以及前台交互测试模式 `interactive`。 |
+| `cmd/lan-input-tray` | Windows 托盘伴侣入口（普通用户权限 Win32 GUI）：托盘图标、连接状态、配对审批窗口、暂停/恢复与允许配对开关，以及被远程控制时的悬浮提示。 |
+| `internal/companion` | 托盘伴侣状态控制器与格式化逻辑（平台无关、可单测）、本地伴随管道客户端与 Win32 托盘/窗口/受控悬浮提示实现（仅 Windows）。 |
 | `src/` | Vite + TypeScript 前端，调用 `src/mygo.ts`（`mygo generate` 自动生成）。 |
 
 ## 4. 安全设计
@@ -139,7 +143,7 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 - 首次启动生成 32 字节 Ed25519 种子，私钥不落盘为明文：macOS 存入登录钥匙串（Keychain 通用密码项，service `app.laninput.identity`，account 由 `identity.json` 绝对路径的 SHA-256 派生）；Windows 用 DPAPI（当前用户范围，附加固定 entropy）加密后写入 `identity.json` 的 `protectedKey`。`identity.json`（0600）只保留公开元数据（设备 ID、名称、创建时间、`keyStore`）。公钥 SHA-256 十六进制即设备指纹（64 个十六进制字符）。
 - 设备 ID = 公钥 SHA-256 的前 16 个十六进制字符；启动时用同一密钥在内存生成自签 X.509 证书（CN=设备 ID，KeyUsage 数字签名，EKU ServerAuth + ClientAuth，有效期 10 年）。
 - 证书固定的是 **Ed25519 公钥指纹**，不是证书字节，因此重新生成的自签证书不会破坏已配对关系。
-- 迁移与回退：旧版 `identity.json` 中的明文 `privateKey` 在首次加载时自动迁入 Keychain / DPAPI 并从文件中擦除，种子不变，因此设备 ID、指纹与 `internal/trust` 信任列表均不受影响。系统安全存储不可用时（例如钥匙串锁定、`CGO_ENABLED=0` 的 macOS 构建、其他平台）回退到 0600 明文文件格式，保证设备仍可使用；`LANINPUT_IDENTITY_KEY_STORE=file` 可强制走文件回退，`go test` 二进制默认使用文件回退以免触碰开发者真实的钥匙串 / DPAPI 数据。开发版 `.app` 为 ad-hoc 签名，重建后首次读取钥匙串时 macOS 可能弹出授权提示。
+- 迁移与失败策略：旧版 `identity.json` 中的明文 `privateKey` 在首次加载时自动迁入 Keychain / DPAPI 并从文件中擦除，种子不变，因此设备 ID、指纹与 `internal/trust` 信任列表均不受影响。系统安全存储不可用或 `Seal` 失败（例如钥匙串锁定、DPAPI 报错、`CGO_ENABLED=0` 的 macOS 构建）时，保存或迁移直接返回错误，绝不回退写入 0600 明文私钥，也不会擦除原文件里的旧明文（解锁后可重试迁移，指纹不变）。只有显式设置 `LANINPUT_IDENTITY_KEY_STORE=file`（或 `"none"`/`"off"`）才允许明文文件后端；`go test` 二进制在未设置该变量时默认使用文件后端，以免触碰开发者真实的钥匙串 / DPAPI 数据。开发版 `.app` 为 ad-hoc 签名，重建后首次读取钥匙串时 macOS 可能弹出授权提示。
 
 ### 4.2 传输安全
 
@@ -168,9 +172,25 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 - 未配对公钥无法获得会话（`SessionReject: untrusted`）。
 - 同一时刻只允许一个活动控制会话；后来的连接收到 `busy`。
 - 只有收到 `Control{active:true}` 后接收端才注入；断开、取消激活或停用接收时注入器自动释放所有已按下的键/鼠标按钮，避免「卡键」。
-- 接收端有 `acceptInput` 本地开关：服务模式用管理员 CLI `ctl pause`/`ctl resume` 控制（初始值由 `config.json` 的 `acceptOnStart` 决定），关闭后立即释放已按下的键并忽略控制请求；交互式前台模式默认接受已信任设备的输入，停止进程即停用。
+- 接收端有 `acceptInput` 本地开关：服务模式由托盘伴侣「暂停输入 / 恢复输入」（普通用户走伴随管道）或管理员 CLI `ctl pause`/`ctl resume` 控制（初始值由 `config.json` 的 `acceptOnStart` 决定），关闭后立即释放已按下的键、清除 `ControlActive` 并忽略控制请求，同时向当前会话发送 `PauseState{paused:true}`（见 5.1/5.3）通知 Mac 停止注入；交互式前台模式默认接受已信任设备的输入，停止进程即停用。
 - mDNS 仅广播设备名、设备 ID、公钥指纹和角色，不广播任何输入内容。
-- 配对需要接收端显式批准：交互式前台模式在控制台提示中输入 `y` 批准；Windows 服务模式在管理员终端通过 `ctl pairings` + `ctl approve <id>` 批准，普通局域网设备即使发起配对也无法自行获批。
+- 配对需要接收端显式批准：交互式前台模式在控制台提示中输入 `y` 批准；Windows 服务模式由当前活动控制台会话用户通过 `pair list` + `pair approve <id>` 批准（见 4.5，无需管理员），或由管理员在提权终端通过 `ctl pairings` + `ctl approve <id>` 批准；普通局域网设备即使发起配对也无法自行获批。
+
+### 4.5 本地配对通道（免管理员）
+
+服务模式需要让当前登录的桌面用户查看待配对验证码并提交批准，但不应为此放宽管理控制管道或输入注入权限：
+
+- 独立命名管道 `\\.\pipe\laninput-pairing`，由 LocalSystem 服务创建。DACL 为受保护 DACL：`D:P(A;;GA;;;SY)(A;;GRGW;;;<活动控制台用户 SID>)`——仅 `SYSTEM` 和活动控制台会话用户可连接，该用户只有读写权限（无 `WRITE_DAC`/`WRITE_OWNER`，不能改写管道 ACL），不授予 `Administrators`、`Everyone`、`Authenticated Users`、`Interactive Users` 等宽泛主体。服务通过 `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken`（需要 `SeTcbPrivilege`）解析当前控制台用户 SID，并每 2 秒对齐一次：控制台用户切换或注销时关闭旧监听与在途连接，用新用户 SID 重建管道。
+- go-winio 创建命名管道时固定带 `FILE_PIPE_REJECT_REMOTE_CLIENTS`，远程（SMB）客户端在内核层被拒绝；配对管道只接受本地连接。
+- 配对管道只接受 `pairings`（列出待配对请求与 6 位 SAS 验证码）、`approve`、`reject` 三个操作，复用 `receiver.Server` 现有配对状态机、6 位 SAS 验证码与 `internal/trust` 信任列表：仍需发送端与接收端对同一请求都确认后才会写入信任列表。`pause`、`resume`、`allow-pairing`、`status` 等管理操作一律拒绝，仍只能通过管理员控制管道 `\\.\pipe\laninput-control`（`PipeSDDL` 仅 `SYSTEM`/`Administrators`）执行；输入注入权限、会话助手管道（`\\.\pipe\laninput-agent`）与信任模型均未放宽。
+- 客户端入口：`service.SendPairingControl` 与 `lan-input-service pair list|approve|reject`（当前控制台用户直接运行，无需提权）。
+- 托盘伴侣使用独立的本地伴随控制管道 `\\.\pipe\laninput-companion`：DACL 与配对管道完全相同（`SYSTEM` 全权 + 活动控制台用户 `GRGW`，受保护 DACL，拒绝远程客户端，控制台用户切换时重建）。它只接受 `status`、`pairings`、`approve`、`reject`、`pause`、`resume`、`allow-pairing`，复用 `HandleControl` 的语义，使当前桌面用户可以在普通权限的 GUI 中查看连接状态、批准/拒绝配对请求、暂停/恢复输入注入以及开关新配对。注意：`pause`/`resume`/`allow-pairing` 与管理员 `ctl` 一样是运行时状态（重启服务后恢复 `config.json`），其中 `resume` 会重新开启输入接收、`allow-pairing`（true）会重新允许新配对请求，属于放宽限制的开关；将该管道权限授予当前控制台用户即意味着信任该桌面用户本人及其会话内进程（DACL 只能隔离其他用户会话与远程机器，无法阻止同一用户会话内的其他进程）。管理员控制管道 `\\.\pipe\laninput-control` 的 `PipeSDDL`、`ctl` 命令、会话助手管道 `\\.\pipe\laninput-agent`、输入注入链路与信任模型均保持不变。
+
+### 4.6 Windows 受控提示
+
+- 托盘伴侣每秒轮询伴随管道 `status`。仅当 `running && acceptInput && session != nil && session.controlActive` 同时成立时，托盘伴侣在屏幕顶部居中显示置顶悬浮横幅「正在被远程控制」（副标题显示控制端设备名与「右键托盘图标可暂停输入」），并在进入控制状态时弹出一次托盘气泡；暂停输入（`acceptInput=false`）、发送端释放控制（`controlActive=false`）、会话断开、服务停止或伴随管道失联后，在下一次轮询（≤1 秒）隐藏横幅并清除气泡。托盘提示与窗口状态文本仍同步显示「正在被 <设备名> 控制」/「已暂停输入」。
+- 悬浮横幅是 `WS_POPUP` 顶层窗口，扩展样式为 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT`，通过 `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW)` 显示，`WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`、`WM_NCHITTEST` 返回 `HTTRANSPARENT`；不调用 `SetForegroundWindow`/`SetFocus`，不安装任何键盘/鼠标钩子，不修改光标或输入队列。横幅不会获得键盘焦点、不会进入前台、鼠标点击穿透到下层窗口，因此不干扰会话助手对当前输入桌面的 `SendInput` 注入。
+- 限制：横幅属于当前用户的默认桌面；锁屏/UAC 安全桌面（Winlogon）显示期间横幅不会出现在安全桌面上，但也不会影响助手切换到该桌面继续注入。
 
 ## 5. 通信协议
 
@@ -201,6 +221,7 @@ LanInput 是一套运行在同一局域网内的键鼠共享工具：
 | `0x0A` | Pong | JSON `{id, ts}` | S→C |
 | `0x0B` | Clipboard | 二进制 Clipboard（文本 + SHA-256 哈希） | 双向 |
 | `0x0C` | DisplayTopology | JSON `{displays: [{id, x, y, width, height, scale, primary}]}`（最多 16 块屏幕） | 双向 |
+| `0x0D` | PauseState | JSON `{paused: true|false}` | S→C |
 | `0x20` | Input | 二进制 InputEvent | C→S |
 | `0x30` | IPCRelease（仅本地命名管道） | 空 | 服务→助手 |
 
@@ -230,6 +251,7 @@ offset size 字段
 - 发送端 `Dial`：TCP 连接 → TLS 1.3 握手（固定指纹校验）→ `ClientHello` → 期待 `SessionAccept`（10 秒超时）。收到 `SessionReject` 立即报错。
 - 会话建立后，发送端读循环为每次读取设置 8 秒超时；发送端每 2 秒发 `Ping`，接收端在原连接上立刻回 `Pong`，发送端据此计算 RTT。接收端读超时为 12 秒（任何帧都会刷新）。
 - 任一方断开/超时：接收端调用注入器 `ReleaseAll`；发送端控制器立刻退出远程模式（恢复本机光标），关闭会话，按 0.5s、1s、2s、4s、5s 封顶的退避重连，直到用户断开或应用退出。重连成功不自动恢复远程控制，需要用户再次按下「开始控制」/热键，避免意外接管。
+- 暂停同步与恢复确认：接收端在发送 `SessionAccept` 后立即发送当前 `PauseState`（建立会话时若已处于暂停也能立即获知），此后 `SetAcceptInput` 改变暂停状态时向当前活动会话推送新的 `PauseState`（`ses.pauseMu` 串行化读取与写入，保证帧顺序；断线重连会重新发送初始状态）。发送端 `Session.readLoop` 解析后更新 `Session.Paused()` 并触发 `SetPauseHandler` 回调：控制器 `onReceiverPause` 在 `paused=true` 时立即停止本地捕获（停止事件 tap、恢复光标、清空输入队列、将连接状态退回 `connected`），置 `ConnectionView.ReceiverPaused=true`、`ResumeRequired=true` 并广播状态，前端显示「已暂停」与禁用的「恢复控制」按钮，`StartControl` 也会拒绝执行；当 `paused=false`（接收端恢复输入）时，`ReceiverPaused` 清零但 `ResumeRequired` 保持为 `true`，主按钮变为可点击的「继续控制」（英文「Continue control」，恢复按钮文案为「恢复控制 / Resume control」），只有用户点击确认或按切换热键调用 `StartControl` 后才重新激活捕获并发送 `Control{active:true}`。连接断开时两个标记都会复位。
 - 顺序保证：单一 TCP 连接 + 单写锁；发送端捕获回调进入有界队列，按序由单写协程发送；接收端单读循环按帧顺序调用注入器队列，注入器在锁定线程内 FIFO 执行。鼠标移动在队列满时允许丢弃以保护键盘/按键，不会重排按键顺序。序号由发送端 `Session.SendInput` 递增写入，接收端只用于校验与诊断。
 
 ### 5.4 坐标与滚动
@@ -292,7 +314,7 @@ offset size 字段
 | 屏幕画面回传 | 独立模块（采集、编码、传输），可评估 RustDesk 的独立组件或 WebRTC；注意 AGPL 边界。 |
 | 热键自定义 | 将热键从固定的 Ctrl+Option+Space 改为配置（键码 + 修饰键），Windows 端可选全局键释放。 |
 | 移动端控制端 | 复用 `internal/sender` 协议包，实现触屏相对/绝对指针与软键盘文本注入；配对与信任模型不变。 |
-| 免管理员配对（服务） | 增加受限的本地控制接口或托盘伴侣进程，使桌面用户能查看待配对码并提交批准；需做本地 ACL 与防伪造。 |
+| 免管理员配对与托盘伴侣 | 已实现：受限本地配对管道 `\\.\pipe\laninput-pairing`、`pair` CLI 与伴随控制管道 `\\.\pipe\laninput-companion`（见 4.5）；`cmd/lan-input-tray` 以普通用户权限提供托盘图标、配对审批窗口、连接状态与暂停/恢复、允许配对开关；控制激活时显示置顶、点击穿透、不激活的「正在被远程控制」悬浮横幅与托盘气泡（见 4.6）。 |
 | 驱动级安全桌面 | 评估 Interception（商业授权）或自研 HID/过滤驱动，封装在 `wininject` 接口后面。 |
 
 ## 8. 参考链接

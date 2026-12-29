@@ -41,14 +41,14 @@ type Identity struct {
 // storedIdentity is the on-disk representation of a device identity. The
 // Ed25519 seed normally lives in OS secure storage (macOS Keychain) or is
 // sealed with DPAPI in ProtectedKey (Windows); only public metadata is kept in
-// the clear. PrivateKey is the legacy 0600 file format and remains as a
-// compatibility fallback when no OS protection is available.
+// the clear. PrivateKey is the legacy 0600 file format, read for migration (or
+// used when the plaintext file backend is explicitly selected).
 type storedIdentity struct {
 	Version      int       `json:"version"`
 	DeviceID     string    `json:"deviceId"`
 	Name         string    `json:"name"`
 	KeyStore     string    `json:"keyStore,omitempty"`     // "keychain", "dpapi" or "file"
-	PrivateKey   string    `json:"privateKey,omitempty"`   // base64 of the 32-byte Ed25519 seed (legacy/fallback)
+	PrivateKey   string    `json:"privateKey,omitempty"`   // base64 of the 32-byte Ed25519 seed (legacy or explicit file mode)
 	ProtectedKey string    `json:"protectedKey,omitempty"` // base64 of the OS-protected seed (Windows DPAPI)
 	CreatedAt    time.Time `json:"createdAt"`
 }
@@ -160,8 +160,8 @@ func Load(path string) (*Identity, error) {
 		}
 	}
 
-	// Fall back to the legacy plaintext key (also the file-only mode used when
-	// no OS secure storage is available).
+	// Read the legacy plaintext key (or the explicit file-only backend) so it
+	// can be migrated below, or loaded directly in explicit file mode.
 	if seed == nil && st.PrivateKey != "" {
 		cand, derr := base64.StdEncoding.DecodeString(st.PrivateKey)
 		if derr != nil || len(cand) != ed25519.SeedSize {
@@ -191,23 +191,30 @@ func Load(path string) (*Identity, error) {
 	}
 
 	// Migrate a legacy plaintext key into OS secure storage, or scrub a
-	// plaintext copy left behind by an interrupted migration. When secure
-	// storage is unavailable the plaintext copy stays as the fallback.
+	// plaintext copy left behind by an interrupted migration. If OS protection
+	// is active and sealing fails, return an error rather than keep using the
+	// plaintext copy; plaintext is only allowed in explicit file backend mode.
 	if st.PrivateKey != "" {
 		migrated := fromProtected
 		if !migrated && p != nil {
-			if blob, serr := p.Seal(path, seed); serr == nil {
-				st.ProtectedKey = encodeProtectedKey(blob)
-				migrated = true
+			blob, serr := p.Seal(path, seed)
+			if serr != nil {
+				return nil, fmt.Errorf("identity: migrate private key to %s: %w", p.Name(), serr)
 			}
+			st.ProtectedKey = encodeProtectedKey(blob)
+			migrated = true
 		}
 		if migrated {
 			st.PrivateKey = ""
 			st.KeyStore = p.Name()
 			st.Version = identityVersion
-			// Best effort: the seed is already safe in OS secure storage. If
-			// the rewrite fails, the plaintext copy is scrubbed on next load.
-			_ = writeStoredIdentity(path, st)
+			// The seed is already safe in OS secure storage; the metadata file
+			// rewrite scrubs the plaintext copy (retried on next load if needed).
+			if werr := writeStoredIdentity(path, st); werr != nil {
+				return nil, fmt.Errorf("identity: scrub migrated private key: %w", werr)
+			}
+		} else if !fileBackendAllowed() {
+			return nil, errors.New("identity: OS secure storage is unavailable and plaintext private key storage is disabled")
 		}
 	}
 
@@ -241,8 +248,10 @@ func seedForDevice(seed []byte, deviceID string) (ed25519.PublicKey, bool) {
 
 // Save persists the identity. On platforms with OS secure storage the seed is
 // kept in the macOS Keychain or sealed with Windows DPAPI and only public
-// metadata is written to path. If OS protection is unavailable the seed falls
-// back to the legacy 0600 file format so the device stays usable.
+// metadata is written to path. If sealing into OS secure storage fails, Save
+// returns the error and never writes a plaintext privateKey to disk. Plaintext
+// 0600 file storage is used only when explicitly selected via
+// LANINPUT_IDENTITY_KEY_STORE=file (or by default inside `go test` binaries).
 func (id *Identity) Save(path string) error {
 	if len(id.PrivateKey) != ed25519.PrivateKeySize {
 		return errors.New("identity: invalid private key")
@@ -258,11 +267,16 @@ func (id *Identity) Save(path string) error {
 		CreatedAt: id.CreatedAt,
 	}
 	if p := activeProtector(); p != nil {
-		if blob, err := p.Seal(path, seed); err == nil {
-			st.KeyStore = p.Name()
-			st.ProtectedKey = encodeProtectedKey(blob)
-			return writeStoredIdentity(path, st)
+		blob, err := p.Seal(path, seed)
+		if err != nil {
+			return fmt.Errorf("identity: seal private key in %s: %w", p.Name(), err)
 		}
+		st.KeyStore = p.Name()
+		st.ProtectedKey = encodeProtectedKey(blob)
+		return writeStoredIdentity(path, st)
+	}
+	if !fileBackendAllowed() {
+		return errors.New("identity: OS secure storage is unavailable; refusing to write plaintext private key (set LANINPUT_IDENTITY_KEY_STORE=file to explicitly opt in)")
 	}
 	st.KeyStore = keyStoreFile
 	st.PrivateKey = base64.StdEncoding.EncodeToString(seed)

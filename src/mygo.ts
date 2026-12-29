@@ -31,6 +31,16 @@ export interface ConnectionView {
   eventsSent: number;
   eventsDropped: number;
   lastError: string;
+  /**
+   * ReceiverPaused is true while the receiver reports its local input as
+   * paused (Windows tray/ctl pause). Injection stops immediately.
+   */
+  receiverPaused: boolean;
+  /**
+   * ResumeRequired is set when the receiver pauses input and stays true
+   * after it resumes, until the user explicitly confirms continuing control.
+   */
+  resumeRequired: boolean;
 }
 
 /**

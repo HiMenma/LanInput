@@ -33,8 +33,10 @@
 | `index.html`、`src/main.ts`、`src/style.css`、`src/mygo.ts` | 前端页面、交互与样式；`src/mygo.ts` 由 `mygo generate` 自动生成 |
 | `mygo.config.ts`、`package.json`、`vite.config.ts`、`tsconfig.json` | MyGo 与 Vite/Bun 构建配置 |
 | `resources/icon.png`、`resources/tray.png` | 应用图标与 macOS 模板托盘图标 |
-| `cmd/lan-input-service/main_windows.go` | Windows 单二进制入口：`install`/`uninstall`/`start`/`stop`/`status`/`ctl`/`interactive`/`agent` |
+| `cmd/lan-input-service/main_windows.go` | Windows 单二进制入口：`install`/`uninstall`/`start`/`stop`/`status`/`ctl`/`pair`/`interactive`/`agent` |
 | `cmd/lan-input-service/main_other.go` | 非 Windows 平台占位入口 |
+| `cmd/lan-input-tray/` | Windows 托盘伴侣入口（普通用户权限 GUI：连接状态、配对审批、暂停/恢复与允许配对开关） |
+| `internal/companion/` | 托盘伴侣的状态控制器、本地伴随管道客户端与 Win32 托盘/窗口实现 |
 | `internal/protocol/` | 帧格式、控制消息 JSON、输入事件二进制编码、Key/Mods/Button 枚举 |
 | `internal/identity/` | Ed25519 身份、设备 ID、公钥指纹、自签 X.509 证书、TLS 1.3 配置 |
 | `internal/secure/` | 证书固定校验、配对 SAS 验证码派生、nonce/ID 生成 |
@@ -45,7 +47,7 @@
 | `internal/sender/` | 发起配对、带固定指纹的拨号、心跳、RTT、输入发送与读循环 |
 | `internal/capture/` | macOS cgo：CGEventTap、权限检测/申请、光标锁定与隐藏 |
 | `internal/wininject/` | Windows 注入器：锁定注入线程、切换输入桌面、`SendInput`、键位映射与 `ReleaseAll` |
-| `internal/service/` | Windows 服务安装/卸载、会话监督、助手启动、命名管道 IPC、`ctl` 客户端、前台交互模式 |
+| `internal/service/` | Windows 服务安装/卸载、会话监督、助手启动、命名管道 IPC（管理控制 + 按用户 ACL 的本地配对通道）、`ctl`/`pair` 客户端、前台交互模式 |
 
 ## 环境要求
 
@@ -70,7 +72,7 @@
 3. macOS 设备名册中会出现自动发现的接收端，也可以手动输入 `IP` 或 `IP:42051` 添加。
 4. 在 macOS 点击「配对」，两端显示同一个 6 位验证码：
    - macOS 端点击「一致，确认配对」；
-   - Windows 交互模式在控制台输入 `y`，服务模式由管理员执行 `lan-input-service.exe ctl pairings` 查看验证码并 `ctl approve <request-id>`；
+   - Windows 交互模式在控制台输入 `y`；服务模式下由当前登录的桌面用户直接执行 `lan-input-service.exe pair list` 查看验证码并 `pair approve <request-id>`（无需管理员），也可由管理员用 `ctl pairings` / `ctl approve <request-id>`；
    - 120 秒内双方都确认才会写入信任列表并自动连接。
 5. 连接后点击「开始远程控制」（或按 `Ctrl+Option+Space`），macOS 光标被锁定/隐藏，键鼠输入转发到 Windows。
 6. 再次按 `Ctrl+Option+Space`、在界面点击停止，或按 `Ctrl+Option+Esc` 紧急释放。
@@ -129,7 +131,7 @@ CGO_ENABLED=1 mygo dev
 | `manual.json` | 手动添加的接收端地址 |
 | `sender.log` | 滚动日志（同时显示在界面「活动记录」中） |
 
-Ed25519 身份私钥种子保存在 macOS 登录钥匙串（service `app.laninput.identity`），`identity.json` 只保存公开元数据。旧版含明文 `privateKey` 的 `identity.json` 会在首次加载时自动迁移，设备 ID 与指纹保持不变。Windows 端用 DPAPI 将种子加密后写入 `identity.json` 的 `protectedKey`。系统安全存储不可用时回退为 0600 明文文件格式。
+Ed25519 身份私钥种子保存在 macOS 登录钥匙串（service `app.laninput.identity`），`identity.json` 只保存公开元数据。旧版含明文 `privateKey` 的 `identity.json` 会在首次加载时自动迁移，设备 ID 与指纹保持不变。Windows 端用 DPAPI 将种子加密后写入 `identity.json` 的 `protectedKey`。系统安全存储不可用或加密入库失败（例如钥匙串锁定）时，加载/保存直接报错返回，绝不回退写入明文私钥；只有显式设置 `LANINPUT_IDENTITY_KEY_STORE=file` 才使用 0600 明文文件格式。
 
 ### macOS 权限授权
 
@@ -226,18 +228,26 @@ cd "C:\Program Files\LanInput"
 
 服务会启动 TLS 监听，注册 mDNS `_laninput._tcp.local.`，并每 2 秒检查活动控制台会话，通过复制该会话 `winlogon.exe` 的 SYSTEM 令牌启动助手进程（优先桌面 `winsta0\Winlogon`，失败回退 `winsta0\Default`）。
 
-**服务模式配对**：服务没有图形界面，配对必须由管理员在同一台 Windows 上批准，且要在 120 秒内完成：
+**服务模式配对**：服务没有图形界面，配对必须由本机用户在同一台 Windows 上批准，且要在 120 秒内完成。**当前登录的桌面用户无需管理员权限**即可执行 `pair` 命令（推荐）：
 
 ```powershell
-# 在 macOS 上点击「配对」后立即执行：
-.\lan-input-service.exe ctl pairings
+# 在 macOS 上点击「配对」后立即执行（普通 PowerShell / 命令提示符即可）：
+.\lan-input-service.exe pair list
 # 核对 macOS 界面显示的 6 位验证码与输出中的 code 是否一致
-.\lan-input-service.exe ctl approve <request-id>
+.\lan-input-service.exe pair approve <request-id>
 # 或拒绝：
+.\lan-input-service.exe pair reject <request-id>
+```
+
+也可以由管理员在提权终端执行等价命令：
+
+```powershell
+.\lan-input-service.exe ctl pairings
+.\lan-input-service.exe ctl approve <request-id>
 .\lan-input-service.exe ctl reject <request-id>
 ```
 
-**运行控制**：
+**运行控制**（仅管理员）：
 
 ```powershell
 .\lan-input-service.exe ctl pause                 # 暂停注入并释放所有已按住的键/鼠标键
@@ -246,7 +256,16 @@ cd "C:\Program Files\LanInput"
 .\lan-input-service.exe ctl allow-pairing on
 ```
 
-`ctl` 命令要求管理员权限（控制命名管道 ACL 仅允许 `SYSTEM` 与 `Administrators`）。
+`ctl` 命令要求管理员权限（控制命名管道 `\\.\pipe\laninput-control` 的 ACL 仅允许 `SYSTEM` 与 `Administrators`）。`pair` 命令走独立的本地配对管道 `\\.\pipe\laninput-pairing`：DACL 只授予 `SYSTEM` 和**当前活动控制台会话用户**的 SID（该用户仅读写权限，不能改 ACL），并拒绝远程客户端；该通道只支持查看待配对请求与 approve/reject，不能暂停/恢复注入或修改 `allow-pairing`。切换控制台用户时服务会重建管道，旧用户立即失去访问权限。6 位 SAS 验证码与信任模型不变：仍需双方确认同一请求后才会写入信任列表。
+
+**托盘伴侣与配对审批界面**（普通用户权限，无需管理员）：
+
+```powershell
+# 在桌面会话中启动托盘伴侣
+.\lan-input-tray.exe
+```
+
+托盘图标提示与右键菜单显示接收端连接状态（未连接 / 已连接 / 正在被控制 / 已暂停输入），可打开配对审批窗口、切换「暂停输入 / 恢复输入」、开关「允许新配对」以及退出。暂停（窗口按钮、右键菜单或管理员 `ctl pause`）会立即释放所有已按住的键，并通过协议帧 `PauseState`（`0x0D`）同步到 Mac 端：Mac 立即停止捕获和发送输入，控制台状态变为「已暂停」并显示禁用的「恢复控制」按钮；Windows 端恢复输入（托盘「恢复输入」或 `ctl resume`）后，Mac 端按钮变为可点击的「继续控制」，只有用户点击确认（或按切换热键）后才会重新开始注入。配对审批窗口列出待配对请求、6 位 SAS 验证码、来源地址、设备指纹与剩余有效期，选中后点击「批准」或「拒绝」；6 位码仍需与 Mac 端显示的一致，批准后信任才生效。当受信任的发送端正在控制本机时，托盘伴侣还会在屏幕顶部居中显示置顶、点击穿透且不抢焦点的「正在被远程控制」悬浮横幅（显示控制端名称与暂停提示），并在控制开始时弹出一次托盘气泡；暂停输入、发送端释放控制、会话断开或服务失联后横幅在 1 秒内消失。该提示不安装钩子、不改变前台窗口或输入焦点，因此不干扰会话助手的 `SendInput` 注入。托盘伴侣通过本地伴随控制管道 `\\.\pipe\laninput-companion` 与服务通信：DACL 与配对管道相同，只授予 `SYSTEM` 与当前活动控制台会话用户的读写权限并拒绝远程客户端，控制台用户切换时重建。`\\.\pipe\laninput-control` 仍仅允许管理员，`ctl` 命令、输入注入链路、会话助手管道与信任模型均未改变。
 
 **停止、卸载与数据目录**：
 
@@ -256,7 +275,7 @@ cd "C:\Program Files\LanInput"
 ```
 
 - 服务数据目录：`C:\ProgramData\LanInput\`
-  - `identity.json`（身份公开元数据；Ed25519 私钥以 DPAPI 加密存于 `protectedKey`，不可用时回退为 0600 明文格式）
+  - `identity.json`（身份公开元数据；Ed25519 私钥以 DPAPI 加密存于 `protectedKey`，DPAPI 不可用时报错返回而非回退明文格式）
   - `peers.json`（已信任的发送端指纹）
   - `config.json`（可选配置，见下）
   - `service.log`、`agent.log`（服务与助手日志）
@@ -362,7 +381,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
 | 连接被拒绝并提示 `busy` | 另一台发送端已建立活动会话 | 在发送端查看会话状态，或断开另一台发送端；接收端同一时刻只允许一个会话 |
 | 连接失败并提示 `untrusted device` 或指纹不匹配 | 接收端信任列表里没有该发送端，或发送端固定指纹与接收端当前身份不符（例如删除过 `identity.json` 或切换了交互/服务数据目录） | 在 macOS「移除」该设备后重新配对；检查两端是否使用了预期的数据目录 |
 | Windows 交互模式无法向登录界面、锁屏或 UAC 窗口注入 | 当前用户进程完整性不足；安全桌面只接受服务模式/SYSTEM 助手尝试 | 安装并启动服务模式；登录前配对需用 `ctl` 批准；`Ctrl+Alt+Delete` 始终不支持 |
-| Windows 服务模式能连接但按键无效 | 服务已 `pause`；没有活动会话助手；或被安全桌面策略拒绝 | `ctl status` 检查 `acceptInput`、会话状态与 `agent` 日志；`ctl resume` 后需发送端重新点击「开始远程控制」；查看 `C:\ProgramData\LanInput\agent.log` |
+| Windows 服务模式能连接但按键无效 | 服务已 `pause`；没有活动会话助手；或被安全桌面策略拒绝 | `ctl status` 检查 `acceptInput`、会话状态与 `agent` 日志；暂停后 Mac 端会显示「恢复控制」；`ctl resume` 或托盘「恢复输入」后需发送端点击「继续控制」确认；查看 `C:\ProgramData\LanInput\agent.log` |
 | 服务启动失败或 `status` 显示 Stopped | 未以管理员安装、exe 被移动/删除、配置非法、端口被占用、被杀毒软件拦截 | 查看「事件查看器 → Windows 日志 → 系统」和 `service.log`；确认安装时登记的 exe 路径仍存在；检查 `config.json` 端口范围；重新 `install` 前先 `uninstall` |
 | `ctl` 提示拒绝访问或找不到管道 | 不是管理员终端，或服务未启动 | 用「以管理员身份运行」的终端执行；先 `lan-input-service.exe status` 确认服务为 Running |
 | 键卡住或无法停止远程控制 | 连接中断时依赖注入器释放；或需要立即停止捕获 | 在 macOS 按 `Ctrl+Option+Esc`，或点击停止、断开连接；在 Windows 服务模式执行 `ctl pause`；重新开始时发送端会重新同步修饰键状态 |
@@ -377,7 +396,6 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
 - 屏幕画面回传（独立模块，评估 WebRTC 等宽松许可组件，注意规避 AGPL 传染）
 - 更细粒度的第三方热键冲突预检（当前在系统注册阶段检测并回滚）
 - 移动端控制端（复用 `internal/sender` 协议、配对和信任模型，提供触屏指针与软键盘文本）
-- 免管理员配对体验（桌面托盘伴侣进程通过受 ACL 保护的本地接口查看并批准待配对请求）
 - 驱动级安全桌面支持（评估 Interception 的商业授权或自研签名 HID/过滤驱动，封装在 `wininject` 接口后）
 
 ## 许可证
