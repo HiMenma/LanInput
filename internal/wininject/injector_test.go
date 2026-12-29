@@ -57,6 +57,15 @@ func (f *fakeSink) scanKeys(events []scanInput) error {
 	return nil
 }
 
+func (f *fakeSink) unicodeKeys(units []uint16) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, u := range units {
+		f.ops = append(f.ops, fmt.Sprintf("uni:%04x", u))
+	}
+	return nil
+}
+
 func (f *fakeSink) numLockOn() bool {
 	f.mu.Lock()
 	f.numLockCalls++
@@ -208,8 +217,10 @@ func TestBatchSubmitReducesSendInputCalls(t *testing.T) {
 	}
 	assertPairedScanInputs(t, batches[0])
 
-	// A shifted letter plus an Alt+numpad fallback character are also packed
-	// into one batch, preserving Shift and Alt down/up order.
+	// A shifted letter plus an Alt+numpad fallback character: NumLock is on by
+	// default here, so both stay in one batch preserving Shift/Alt order.
+	// When NumLock is off, the Alt+numpad sequence is isolated from the NumLock
+	// toggle in separate batches (TestNumLockToggleIsolatedFromAltDigits).
 	typeText(t, inj, "A你")
 	assertPairedScans(t, sk.take())
 	batches = sk.takeBatches()
@@ -233,6 +244,51 @@ func TestBatchSubmitReducesSendInputCalls(t *testing.T) {
 	assertPairedScanInputs(t, batches[0])
 }
 
+func TestNumLockToggleIsolatedFromAltDigits(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	sk.numLock = false
+	must(t, inj.SetActive(true))
+
+	typeText(t, inj, "你")
+	batches := sk.takeBatches()
+	// Expect: [NumLock tap], [Alt+numpad], [NumLock tap] — three separate
+	// submissions so GetKeyState(VK_NUMLOCK) reflects the toggle when digits run.
+	if len(batches) != 3 {
+		t.Fatalf("batches = %d, want 3 (numlock on, alt code, numlock off): %v", len(batches), batches)
+	}
+	nlBatch := []scanInput{{scan: 0x45}, {scan: 0x45, up: true}}
+	if !reflect.DeepEqual(batches[0], nlBatch) || !reflect.DeepEqual(batches[2], nlBatch) {
+		t.Fatalf("NumLock batches not isolated: %v", batches)
+	}
+	wantDigits := []scanInput{
+		{scan: 0x38},
+		{scan: 0x52}, {scan: 0x52, up: true},
+		{scan: 0x50}, {scan: 0x50, up: true},
+		{scan: 0x52}, {scan: 0x52, up: true},
+		{scan: 0x51}, {scan: 0x51, up: true},
+		{scan: 0x50}, {scan: 0x50, up: true},
+		{scan: 0x52}, {scan: 0x52, up: true},
+		{scan: 0x38, up: true},
+	}
+	if !reflect.DeepEqual(batches[1], wantDigits) {
+		t.Fatalf("Alt-code batch:\n got %v\nwant %v", batches[1], wantDigits)
+	}
+	if sk.numLockCalls != 1 {
+		t.Fatalf("numLockOn calls = %d, want 1", sk.numLockCalls)
+	}
+}
+
+func TestNonBMPUsesUnicodeSurrogateFallback(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	must(t, inj.SetActive(true))
+	typeText(t, inj, "😀")
+	got := sk.take()
+	want := []string{"uni:d83d", "uni:de00"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("emoji ops = %v, want %v", got, want)
+	}
+}
+
 func TestBatchNumLockCheckedOncePerText(t *testing.T) {
 	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
 	sk.numLock = false
@@ -242,13 +298,17 @@ func TestBatchNumLockCheckedOncePerText(t *testing.T) {
 	// NumLock is toggled on before and restored after each Alt-code sequence.
 	typeText(t, inj, "éè")
 	batches := sk.takeBatches()
-	if len(batches) != 1 {
-		t.Fatalf("batches = %d, want 1", len(batches))
+	// Two unmappable runes in one text command share a single NumLock query;
+	// NumLock toggles on/off are isolated from the Alt-digit batches.
+	if len(batches) != 3 {
+		t.Fatalf("batches = %d, want 3 (numlock on, alt codes, numlock off)", len(batches))
 	}
 	if sk.numLockCalls != 1 {
 		t.Fatalf("numLockOn calls = %d, want 1", sk.numLockCalls)
 	}
-	assertPairedScanInputs(t, batches[0])
+	for _, b := range batches {
+		assertPairedScanInputs(t, b)
+	}
 }
 
 func TestTextUsesPhysicalKeyPath(t *testing.T) {
@@ -406,10 +466,10 @@ func TestUnmappableRuneFallback(t *testing.T) {
 	}
 	assertPairedScans(t, got)
 
-	// Characters outside the BMP cannot be entered by Alt+numpad and are
-	// skipped rather than emitting an unpaired or invalid key sequence.
+	// Characters outside the BMP cannot be entered via Alt+numpad and use
+	// KEYEVENTF_UNICODE surrogate pairs instead.
 	typeText(t, inj, "😀")
-	expectOps(t, sk)
+	expectOps(t, sk, "uni:d83d", "uni:de00")
 }
 
 func TestUnmappableRuneRestoresNumLock(t *testing.T) {
@@ -707,4 +767,17 @@ func TestPlatformSinkIsUnsupportedOffWindows(t *testing.T) {
 	}
 	must(t, inj.ReleaseAll())
 	must(t, inj.SetActive(false))
+}
+
+func TestDesktopTopologyRunsOnInjectorThread(t *testing.T) {
+	inj, sk := newTestInjector(t, Config{MetaAsCtrl: true})
+	if _, err := inj.DesktopTopology(); err != nil {
+		t.Fatalf("DesktopTopology: %v", err)
+	}
+	sk.mu.Lock()
+	ticks := sk.ticks
+	sk.mu.Unlock()
+	if ticks < 1 {
+		t.Fatalf("DesktopTopology did not tick the worker desktop, ticks=%d", ticks)
+	}
 }

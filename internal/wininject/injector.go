@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"laninput/internal/protocol"
 )
@@ -51,6 +52,7 @@ type sink interface {
 	key(vk uint16, extended bool, up bool) error
 	scanKey(scan uint16, extended bool, up bool) error
 	scanKeys(events []scanInput) error
+	unicodeKeys(units []uint16) error
 	numLockOn() bool
 	mouseMove(dx, dy int32) error
 	// mouseMoveAbs moves the pointer to absolute virtual-desktop coordinates
@@ -77,6 +79,7 @@ const (
 	cmdInject cmdKind = iota
 	cmdSetActive
 	cmdReleaseAll
+	cmdDesktopTopology
 )
 
 type command struct {
@@ -84,6 +87,7 @@ type command struct {
 	ev     protocol.InputEvent
 	active bool
 	reply  chan error
+	topo   chan protocol.DisplayTopology
 }
 
 // New creates and starts an injector backed by the platform sink. On
@@ -130,6 +134,13 @@ func (inj *Injector) worker(cfg Config, sk sink) {
 				err = st.setActive(c.active)
 			case cmdReleaseAll:
 				err = st.releaseAll()
+			case cmdDesktopTopology:
+				// Query monitors on the worker's OS thread after attaching it
+				// to the current input desktop: EnumDisplayMonitors is scoped to
+				// the thread's desktop and returns nothing on Winlogon.
+				sk.tick()
+				topo := Topology()
+				c.topo <- topo
 			}
 			c.reply <- err
 		case <-ticker.C:
@@ -143,7 +154,9 @@ func (inj *Injector) worker(cfg Config, sk sink) {
 }
 
 func (inj *Injector) call(c command) error {
-	c.reply = make(chan error, 1)
+	if c.reply == nil {
+		c.reply = make(chan error, 1)
+	}
 	select {
 	case inj.cmds <- c:
 	case <-inj.stop:
@@ -173,6 +186,19 @@ func (inj *Injector) SetActive(active bool) error {
 // still be holding.
 func (inj *Injector) ReleaseAll() error {
 	return inj.call(command{kind: cmdReleaseAll})
+}
+
+// DesktopTopology returns the display layout of the active input desktop,
+// enumerated from the injector's own OS thread. Unlike the package-level
+// Topology, this attaches the calling thread to the input desktop first so a
+// helper started on winsta0\Winlogon still reports the user desktop's monitors.
+func (inj *Injector) DesktopTopology() (protocol.DisplayTopology, error) {
+	topoCh := make(chan protocol.DisplayTopology, 1)
+	cmd := command{kind: cmdDesktopTopology, topo: topoCh}
+	if err := inj.call(cmd); err != nil {
+		return protocol.DisplayTopology{}, err
+	}
+	return <-topoCh, nil
 }
 
 // Close releases held input, stops the worker and waits for it to exit.
@@ -371,15 +397,81 @@ func (b *scanBatch) numLockOn(sk sink) bool {
 func (s *state) typeText(text string) error {
 	var b scanBatch
 	caps := beginTextLayout()
+	numLockToggled := false
+	nl, _ := hardwareStroke(vkNumLock)
+	// NumLock taps must never share a SendInput batch with Alt+numpad digits:
+	// within one batch the toggle is not reflected in GetKeyState when the
+	// foreground app processes the digits, turning Alt+0xxxx into Insert/Home.
+	toggleNumLock := func() error {
+		if nl.scan == 0 {
+			return nil
+		}
+		if err := s.flushScanBatch(&b); err != nil {
+			return err
+		}
+		if err := s.sk.scanKeys([]scanInput{
+			{scan: nl.scan, extended: nl.extended},
+			{scan: nl.scan, extended: nl.extended, up: true},
+		}); err != nil {
+			s.markBatchHeld(b.events)
+			return err
+		}
+		time.Sleep(numLockSettleDelay)
+		return nil
+	}
+	restoreNumLock := func() error {
+		if !numLockToggled {
+			return s.flushScanBatch(&b)
+		}
+		if err := s.flushScanBatch(&b); err != nil {
+			return err
+		}
+		if err := toggleNumLock(); err != nil {
+			return err
+		}
+		numLockToggled = false
+		return nil
+	}
 	for _, r := range text {
+		if r > 0xffff {
+			// Outside the BMP (e.g. emoji): Alt+numpad cannot encode it, so flush
+			// pending physical keys and emit KEYEVENTF_UNICODE surrogate pairs.
+			if err := s.flushScanBatch(&b); err != nil {
+				return err
+			}
+			if err := restoreNumLock(); err != nil {
+				return err
+			}
+			if err := s.sk.unicodeKeys(utf16.Encode([]rune{r})); err != nil {
+				return err
+			}
+			continue
+		}
 		st, ok := strokeForRune(r, caps)
 		if ok {
 			s.appendStroke(&b, st)
 			continue
 		}
-		s.appendUnmappable(&b, r)
+		if !numLockToggled && !b.numLockOn(s.sk) {
+			if err := s.flushScanBatch(&b); err != nil {
+				return err
+			}
+			if err := toggleNumLock(); err != nil {
+				return err
+			}
+			numLockToggled = true
+		}
+		s.appendUnmappableDigits(&b, r)
 	}
-	return s.flushScanBatch(&b)
+	return restoreNumLock()
+}
+
+const numLockSettleDelay = 15 * time.Millisecond
+
+func (s *state) markBatchHeld(events []scanInput) {
+	for _, e := range events {
+		s.physHeld[physKey{scan: e.scan, extended: e.extended}] = true
+	}
 }
 
 // flushScanBatch submits all events in one call. If submission fails, every
@@ -389,14 +481,14 @@ func (s *state) flushScanBatch(b *scanBatch) error {
 	if len(b.events) == 0 {
 		return nil
 	}
-	if err := s.sk.scanKeys(b.events); err != nil {
+	events := b.events
+	b.events = nil
+	if err := s.sk.scanKeys(events); err != nil {
 		// ErrUnsupported means no events were injected at all; any other
 		// failure may have injected part of the batch, so keep every key as
 		// potentially held for releaseAll.
 		if !errors.Is(err, ErrUnsupported) {
-			for _, e := range b.events {
-				s.physHeld[physKey{scan: e.scan, extended: e.extended}] = true
-			}
+			s.markBatchHeld(events)
 		}
 		return err
 	}
@@ -427,32 +519,15 @@ func (s *state) appendStroke(b *scanBatch, st keyStroke) {
 	}
 }
 
-// appendUnmappable handles BMP characters with no physical key on the active
-// Windows layout using Alt + numpad decimal entry. This stays on the physical
-// key path so no KEYEVENTF_UNICODE event bypasses the keyboard layout/IME.
-// Characters outside the BMP (e.g. emoji) cannot be entered this way and are
-// skipped.
-func (s *state) appendUnmappable(b *scanBatch, r rune) {
-	if r < 0 || r > 0xffff {
-		return
-	}
+// appendUnmappableDigits appends an Alt + numpad decimal sequence for a BMP
+// character (Alt down, decimal digits, Alt up) into b. NumLock must already be
+// on and is managed separately by typeText in its own SendInput calls.
+func (s *state) appendUnmappableDigits(b *scanBatch, r rune) {
 	altStroke, ok := hardwareStroke(vkLMenu)
 	if !ok {
 		return
 	}
 	alt := physKey{scan: altStroke.scan, extended: altStroke.extended}
-
-	// Numpad digits only produce digits when NumLock is on; restore it after.
-	toggleNumLock := !b.numLockOn(s.sk)
-	var numLock physKey
-	if toggleNumLock {
-		nl, ok := hardwareStroke(vkNumLock)
-		if !ok {
-			return
-		}
-		numLock = physKey{scan: nl.scan, extended: nl.extended}
-		b.tap(numLock)
-	}
 	b.down(alt)
 	for _, d := range altCodeDigits(uint16(r)) {
 		if st, ok := hardwareStroke(vkNumpad0 + uint16(d-'0')); ok {
@@ -460,9 +535,6 @@ func (s *state) appendUnmappable(b *scanBatch, r rune) {
 		}
 	}
 	b.up(alt)
-	if toggleNumLock {
-		b.tap(numLock)
-	}
 }
 
 // altCodeDigits returns the decimal Alt-code digits for a UTF-16 code unit.

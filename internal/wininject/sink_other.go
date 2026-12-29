@@ -11,6 +11,7 @@ func newPlatformSink(cfg Config) sink { return unsupportedSink{} }
 func (unsupportedSink) key(uint16, bool, bool) error     { return ErrUnsupported }
 func (unsupportedSink) scanKey(uint16, bool, bool) error { return ErrUnsupported }
 func (unsupportedSink) scanKeys([]scanInput) error       { return ErrUnsupported }
+func (unsupportedSink) unicodeKeys([]uint16) error       { return ErrUnsupported }
 func (unsupportedSink) numLockOn() bool                  { return true }
 func (unsupportedSink) mouseMove(int32, int32) error     { return ErrUnsupported }
 func (unsupportedSink) mouseMoveAbs(int32, int32) error  { return ErrUnsupported }

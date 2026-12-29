@@ -93,7 +93,13 @@ func resolveStrokeOnWindows(r rune, hkl uintptr) strokeEntry {
 	// Layout has no key for this rune; US-ASCII still has a fixed hardware
 	// position that IMEs on US-style layouts can consume.
 	if a, ok := ansiStroke(r); ok {
-		return strokeEntry{scan: a.scan, shift: a.shift, extended: a.extended, ok: true}
+		return strokeEntry{
+			scan:     a.scan,
+			shift:    a.shift,
+			extended: a.extended,
+			capsSens: (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'),
+			ok:       true,
+		}
 	}
 	return strokeEntry{}
 }
