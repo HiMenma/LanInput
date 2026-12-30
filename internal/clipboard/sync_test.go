@@ -261,6 +261,56 @@ func TestSyncerUnsupportedBackendDisables(t *testing.T) {
 	}
 }
 
+func TestSyncerSkipsWhenDesktopUnavailable(t *testing.T) {
+	backend := &fakeBackend{text: "old clipboard", readErr: ErrDesktopUnavailable}
+	sent := &sentLog{}
+	var logMu sync.Mutex
+	var logs []string
+	s := NewSyncer(backend, sent.send, func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, format)
+		logMu.Unlock()
+	})
+
+	// Locked desktop: baseline and polling skip without warnings.
+	s.Baseline()
+	for i := 0; i < 5; i++ {
+		s.PollLocal()
+	}
+	if got := sent.snapshot(); len(got) != 0 {
+		t.Fatalf("locked desktop sent %v, want nothing", got)
+	}
+	logMu.Lock()
+	n := len(logs)
+	logMu.Unlock()
+	if n != 0 {
+		t.Fatalf("locked desktop logged %d warning(s), want none", n)
+	}
+
+	// Unlocking records the first readable clipboard as the deferred baseline
+	// instead of pushing the stale content to the peer.
+	backend.mu.Lock()
+	backend.readErr = nil
+	backend.mu.Unlock()
+	s.PollLocal()
+	if got := sent.snapshot(); len(got) != 0 {
+		t.Fatalf("first poll after unlock sent %v, want nothing (baseline)", got)
+	}
+	backend.set("new clipboard")
+	s.PollLocal()
+	if got := sent.snapshot(); len(got) != 1 || got[0] != "new clipboard" {
+		t.Fatalf("sent = %v, want [new clipboard]", got)
+	}
+
+	// Remote writes while locked report the desktop as unavailable.
+	backend.mu.Lock()
+	backend.writeErr = ErrDesktopUnavailable
+	backend.mu.Unlock()
+	if err := s.HandleRemote("from peer"); !errors.Is(err, ErrDesktopUnavailable) {
+		t.Fatalf("HandleRemote while locked = %v, want ErrDesktopUnavailable", err)
+	}
+}
+
 func TestConcurrentBackendAccessIsSerialised(t *testing.T) {
 	// Multiple Syncers (each with its own Backend interface value, as when
 	// reconnecting sessions overlap shutdown) share the real system clipboard.

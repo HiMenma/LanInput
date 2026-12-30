@@ -16,6 +16,11 @@ import (
 var (
 	// ErrUnsupported is returned on platforms without a clipboard backend.
 	ErrUnsupported = errors.New("clipboard: not supported on this platform")
+	// ErrDesktopUnavailable is returned when the interactive desktop cannot be
+	// reached, for example while the session is locked on the Winlogon secure
+	// desktop. The clipboard belongs to the thread's desktop, so polling skips
+	// quietly and resumes once the interactive desktop is active again.
+	ErrDesktopUnavailable = errors.New("clipboard: interactive desktop unavailable")
 	// ErrTooLarge is returned when clipboard text exceeds protocol.MaxClipboardTextSize.
 	ErrTooLarge = protocol.ErrClipboardTooLarge
 	// ErrInvalidText is returned when clipboard text is not valid UTF-8.
@@ -44,6 +49,10 @@ type Syncer struct {
 	lastHash [32]byte
 	hasHash  bool
 	disabled bool
+	// needsBaseline defers Baseline until the interactive desktop becomes
+	// available, so the clipboard content that existed while locked is not
+	// pushed to the peer on unlock.
+	needsBaseline bool
 
 	logMu   sync.Mutex
 	lastLog time.Time
@@ -82,13 +91,19 @@ func (s *Syncer) Baseline() {
 	if !s.disabled {
 		text, err := s.backend.ReadText()
 		if err != nil {
-			if errors.Is(err, ErrUnsupported) {
+			switch {
+			case errors.Is(err, ErrUnsupported):
 				s.disabled = true
+				logErr = err
+			case errors.Is(err, ErrDesktopUnavailable):
+				s.needsBaseline = true
+			default:
+				logErr = err
 			}
-			logErr = err
 		} else {
 			s.lastHash = protocol.HashText(text)
 			s.hasHash = true
+			s.needsBaseline = false
 		}
 	}
 	s.mu.Unlock()
@@ -110,14 +125,26 @@ func (s *Syncer) PollLocal() {
 	}
 	text, err := s.backend.ReadText()
 	if err != nil {
-		if errors.Is(err, ErrUnsupported) {
+		switch {
+		case errors.Is(err, ErrUnsupported):
 			s.disabled = true
+		case errors.Is(err, ErrDesktopUnavailable):
+			// Locked or secure desktop: skip silently and retry next tick.
+			s.mu.Unlock()
+			return
 		}
 		s.mu.Unlock()
 		s.warnf("clipboard: read local clipboard: %v", err)
 		return
 	}
 	hash := protocol.HashText(text)
+	if s.needsBaseline {
+		s.lastHash = hash
+		s.hasHash = true
+		s.needsBaseline = false
+		s.mu.Unlock()
+		return
+	}
 	if s.hasHash && hash == s.lastHash {
 		s.mu.Unlock()
 		return
