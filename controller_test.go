@@ -487,6 +487,139 @@ func TestUpdateShortcutsPersistsAndRollsBack(t *testing.T) {
 	t.Logf("registered=%v unregistered=%v", registered, unregistered)
 }
 
+func TestShortcutToggleDedupesAcrossPaths(t *testing.T) {
+	c := newTestControllerForShortcuts(t)
+	now := time.Unix(1000, 0)
+	c.now = func() time.Time { return now }
+	fired := make(chan string, 8)
+	c.toggleAction = func() error { fired <- "toggle"; return nil }
+
+	// One physical press seen by the global callback and the captured event
+	// stream must toggle exactly once.
+	if !c.triggerToggleShortcut(shortcutSourceGlobal) {
+		t.Fatal("first trigger rejected")
+	}
+	if c.triggerToggleShortcut(shortcutSourceCapture) {
+		t.Fatal("same press from the capture path must be debounced")
+	}
+	select {
+	case <-fired:
+	case <-time.After(time.Second):
+		t.Fatal("toggle action did not run")
+	}
+
+	// A late duplicate callback from the same press inside the debounce window
+	// is dropped too.
+	now = now.Add(hotkeyDebounce - time.Millisecond)
+	if c.triggerToggleShortcut(shortcutSourceGlobal) {
+		t.Fatal("late duplicate inside the debounce window must be dropped")
+	}
+
+	// A new press after the debounce window toggles again.
+	now = now.Add(2 * time.Millisecond)
+	if !c.triggerToggleShortcut(shortcutSourceGlobal) {
+		t.Fatal("new press after debounce rejected")
+	}
+	select {
+	case <-fired:
+	case <-time.After(time.Second):
+		t.Fatal("second toggle action did not run")
+	}
+	select {
+	case <-fired:
+		t.Fatal("unexpected extra toggle action")
+	default:
+	}
+}
+
+func TestShortcutReleaseDedupesAcrossPaths(t *testing.T) {
+	c := newTestControllerForShortcuts(t)
+	now := time.Unix(2000, 0)
+	c.now = func() time.Time { return now }
+	fired := make(chan string, 8)
+	c.stopAction = func() { fired <- "stop" }
+
+	// Release does nothing outside capture and must not arm the debounce.
+	if c.triggerReleaseShortcut(shortcutSourceGlobal) {
+		t.Fatal("release while idle must be rejected")
+	}
+
+	c.mu.Lock()
+	c.capturing = true
+	c.mu.Unlock()
+
+	if !c.triggerReleaseShortcut(shortcutSourceCapture) {
+		t.Fatal("release while capturing rejected")
+	}
+	if c.triggerReleaseShortcut(shortcutSourceGlobal) {
+		t.Fatal("same release press from the global path must be debounced")
+	}
+	select {
+	case <-fired:
+	case <-time.After(time.Second):
+		t.Fatal("stop action did not run")
+	}
+
+	now = now.Add(hotkeyDebounce - time.Millisecond)
+	if c.triggerReleaseShortcut(shortcutSourceGlobal) {
+		t.Fatal("repeat release inside the debounce window must be dropped")
+	}
+	now = now.Add(2 * time.Millisecond)
+	if !c.triggerReleaseShortcut(shortcutSourceGlobal) {
+		t.Fatal("release after debounce rejected")
+	}
+	select {
+	case <-fired:
+	case <-time.After(time.Second):
+		t.Fatal("second stop action did not run")
+	}
+}
+
+func TestCaptureChordEventIgnoresAutoRepeat(t *testing.T) {
+	tog, err := shortcuts.Parse(shortcuts.DefaultToggle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := shortcuts.Parse(shortcuts.DefaultRelease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st captureChordState
+	toggleDown := protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeySpace), Mods: protocol.ModCtrl | protocol.ModAlt}
+	if got := captureChordEvent(toggleDown, tog, rel, &st); got != captureChordToggle {
+		t.Fatalf("first toggle key-down = %v, want toggle", got)
+	}
+	for i := 0; i < 3; i++ {
+		if got := captureChordEvent(toggleDown, tog, rel, &st); got != captureChordNone {
+			t.Fatalf("auto-repeat key-down #%d = %v, want none", i, got)
+		}
+	}
+	toggleUp := protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeySpace), Mods: protocol.ModCtrl | protocol.ModAlt}
+	if got := captureChordEvent(toggleUp, tog, rel, &st); got != captureChordNone {
+		t.Fatalf("toggle key-up = %v, want none", got)
+	}
+	if got := captureChordEvent(toggleDown, tog, rel, &st); got != captureChordToggle {
+		t.Fatalf("toggle key-down after release = %v, want toggle", got)
+	}
+
+	releaseDown := protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyEscape), Mods: protocol.ModCtrl | protocol.ModAlt}
+	if got := captureChordEvent(releaseDown, tog, rel, &st); got != captureChordRelease {
+		t.Fatalf("release key-down = %v, want release", got)
+	}
+	if got := captureChordEvent(releaseDown, tog, rel, &st); got != captureChordNone {
+		t.Fatalf("release auto-repeat = %v, want none", got)
+	}
+	releaseUp := protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeyEscape), Mods: protocol.ModCtrl | protocol.ModAlt}
+	captureChordEvent(releaseUp, tog, rel, &st)
+	if got := captureChordEvent(releaseDown, tog, rel, &st); got != captureChordRelease {
+		t.Fatalf("release key-down after key-up = %v, want release", got)
+	}
+
+	if got := captureChordEvent(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyA)}, tog, rel, &st); got != captureChordNone {
+		t.Fatalf("plain key = %v, want none", got)
+	}
+}
+
 func TestNextBackoffCaps(t *testing.T) {
 	got := []time.Duration{initialBackoff}
 	for i := 0; i < 6; i++ {

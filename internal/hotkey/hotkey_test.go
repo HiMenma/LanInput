@@ -1,0 +1,293 @@
+package hotkey
+
+import (
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"laninput/internal/shortcuts"
+)
+
+func TestDefaultChordsMapToCarbonKeyCodes(t *testing.T) {
+	tog, err := shortcuts.Parse(shortcuts.DefaultToggle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := shortcuts.Parse(shortcuts.DefaultRelease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, ok := chordKeyCode(tog); !ok || code != 0x31 { // kVK_Space
+		t.Fatalf("toggle key code = %#x ok=%v, want 0x31", code, ok)
+	}
+	if code, ok := chordKeyCode(rel); !ok || code != 0x35 { // kVK_Escape
+		t.Fatalf("release key code = %#x ok=%v, want 0x35", code, ok)
+	}
+	// Ctrl+Alt is Carbon controlKey|optionKey and CG control|alternate.
+	if got, want := chordCarbonMods(tog), uint32(carbonControlMod|carbonOptionMod); got != want {
+		t.Fatalf("toggle carbon mods = %#x, want %#x", got, want)
+	}
+	if got, want := chordCarbonMods(tog), uint32((1<<12)|(1<<11)); got != want {
+		t.Fatalf("toggle carbon mods = %#x, want %#x", got, want)
+	}
+	if got, want := ChordFlags(tog), cgFlagControl|cgFlagAlternate; got != want {
+		t.Fatalf("toggle CG flags = %#x, want %#x", got, want)
+	}
+	if got, want := chordModsFor(tog), modCtrl|modAlt; got != want {
+		t.Fatalf("toggle mods = %#x, want %#x", got, want)
+	}
+}
+
+func TestEveryParsedKeyHasVirtualKeyCode(t *testing.T) {
+	tokens := []string{
+		"Space", "Enter", "Tab", "Escape", "Backspace", "Delete", "Insert",
+		"Home", "End", "PageUp", "PageDown", "Up", "Down", "Left", "Right",
+		"-", "=", "[", "]", "\\", ";", "'", "`", ",", ".", "/",
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		tokens = append(tokens, string(c))
+	}
+	for c := '0'; c <= '9'; c++ {
+		tokens = append(tokens, string(c))
+	}
+	for _, f := range []string{
+		"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10",
+		"F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20",
+	} {
+		tokens = append(tokens, f)
+	}
+	for _, tok := range tokens {
+		ch, err := shortcuts.Parse("Ctrl+Alt+" + tok)
+		if err != nil {
+			t.Fatalf("Parse(Ctrl+Alt+%s): %v", tok, err)
+		}
+		if _, ok := chordKeyCode(ch); !ok {
+			t.Errorf("no macOS virtual key code for %q", ch.Key)
+		}
+	}
+	// The "+" accelerator parses as Shift+"=" and uses kVK_ANSI_Equal.
+	plus, err := shortcuts.Parse("Ctrl+Alt++")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, ok := chordKeyCode(plus); !ok || code != 0x18 || !plus.Shift {
+		t.Fatalf("plus key = %#x ok=%v shift=%v, want 0x18 shift", code, ok, plus.Shift)
+	}
+}
+
+func TestChordMatchesCGEvent(t *testing.T) {
+	ch, err := shortcuts.Parse("Ctrl+Alt+Escape")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags := cgFlagControl | cgFlagAlternate
+	if !chordMatchesCGEvent(ch, 0x35, flags) {
+		t.Fatal("exact chord should match")
+	}
+	// Caps Lock (0x10000), numeric pad (0x200000) and Fn (0x800000) are ignored.
+	if !chordMatchesCGEvent(ch, 0x35, flags|0x00010000|0x00200000|0x00800000) {
+		t.Fatal("non-primary flags must not break the match")
+	}
+	if chordMatchesCGEvent(ch, 0x35, flags|cgFlagShift) {
+		t.Fatal("extra Shift must not match")
+	}
+	if chordMatchesCGEvent(ch, 0x31, flags) {
+		t.Fatal("different key must not match")
+	}
+	if ch2, _ := shortcuts.Parse("Ctrl+Option+Shift+F18"); !chordMatchesCGEvent(ch2, 0x4F, cgFlagControl|cgFlagAlternate|cgFlagShift) {
+		t.Fatal("Ctrl+Option+Shift+F18 must map to 0x4F")
+	}
+	if ch3, _ := shortcuts.Parse("Ctrl+Option+Shift+F19"); !chordMatchesCGEvent(ch3, 0x50, cgFlagControl|cgFlagAlternate|cgFlagShift) {
+		t.Fatal("Ctrl+Option+Shift+F19 must map to 0x50")
+	}
+}
+
+func TestManagerRegisterUpdateUnregisterLifecycle(t *testing.T) {
+	origInstall, origReg, origUnreg, origTap := osInstallHandler, osRegister, osUnregister, osWatchTap
+	defer func() {
+		osInstallHandler, osRegister, osUnregister, osWatchTap = origInstall, origReg, origUnreg, origTap
+	}()
+
+	installed := 0
+	type regCall struct {
+		code uint16
+		mods uint32
+		id   uint32
+	}
+	var regs []regCall
+	var unregs []uintptr
+	failNext := false
+	osInstallHandler = func() error { installed++; return nil }
+	osRegister = func(code uint16, mods uint32, id uint32) (uintptr, int32) {
+		if failNext {
+			return 0, -9878
+		}
+		regs = append(regs, regCall{code, mods, id})
+		return uintptr(len(regs) * 100), 0
+	}
+	osUnregister = func(ref uintptr) int32 {
+		unregs = append(unregs, ref)
+		return 0
+	}
+	osWatchTap = func(_ <-chan struct{}, setup chan<- tapSetup, exited chan<- struct{}) {
+		go func() {
+			defer close(exited)
+			setup <- tapSetup{err: ErrUnsupported}
+		}()
+	}
+
+	m := New(nil)
+	defer m.Close()
+	m.Start()
+
+	fired := make(chan string, 4)
+	if err := m.Register("ctrl+alt+space", func() { fired <- "toggle-1" }); err != nil {
+		t.Fatalf("Register default toggle: %v", err)
+	}
+	if installed != 1 || len(regs) != 1 {
+		t.Fatalf("installed=%d regs=%v", installed, regs)
+	}
+	if regs[0].code != 0x31 || regs[0].mods != carbonControlMod|carbonOptionMod {
+		t.Fatalf("carbon registration = %+v, want Space + Ctrl+Option", regs[0])
+	}
+
+	m.dispatchCarbon(regs[0].id)
+	select {
+	case got := <-fired:
+		if got != "toggle-1" {
+			t.Fatalf("got %q, want toggle-1", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("carbon callback did not fire")
+	}
+	if !m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0) {
+		t.Fatal("tap should match Ctrl+Alt+Space and suppress it")
+	}
+	select {
+	case got := <-fired:
+		if got != "toggle-1" {
+			t.Fatalf("tap dispatched %q, want toggle-1", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tap callback did not fire")
+	}
+
+	// Updating to a new chord unregisters the old one from both paths.
+	m.Unregister("Ctrl+Alt+Space")
+	if len(unregs) != 1 || unregs[0] != 100 {
+		t.Fatalf("unregisters = %v, want [100]", unregs)
+	}
+	if m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0) {
+		t.Fatal("unregistered toggle chord must not match the tap")
+	}
+	m.dispatchCarbon(regs[0].id)
+	select {
+	case got := <-fired:
+		t.Fatalf("unregistered chord still fired %q", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// A failed OS registration returns an error and leaves nothing bound.
+	failNext = true
+	if err := m.Register("Ctrl+Alt+Shift+F18", func() { fired <- "nope" }); err == nil {
+		t.Fatal("failed OS registration must return an error")
+	}
+	failNext = false
+	if m.dispatchTap(0x4F, cgFlagControl|cgFlagAlternate|cgFlagShift, 0) {
+		t.Fatal("failed registration must not be bound in the tap")
+	}
+
+	if err := m.Register("Ctrl+Alt+Shift+F18", func() { fired <- "toggle-2" }); err != nil {
+		t.Fatalf("Register new toggle: %v", err)
+	}
+	if !m.dispatchTap(0x4F, cgFlagControl|cgFlagAlternate|cgFlagShift, 0) {
+		t.Fatal("new toggle chord should match the tap")
+	}
+	select {
+	case got := <-fired:
+		if got != "toggle-2" {
+			t.Fatalf("got %q, want toggle-2", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new chord callback did not fire")
+	}
+	if m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0) {
+		t.Fatal("old chord must stay unbound after the update")
+	}
+
+	// Close releases the remaining Carbon registration.
+	m.Close()
+	if len(unregs) != 2 {
+		t.Fatalf("unregisters after Close = %v, want 2 entries", unregs)
+	}
+}
+
+func TestManagerTablesTrackRegistrationChanges(t *testing.T) {
+	m := &Manager{
+		entries: make(map[string]*entry),
+		byID:    make(map[uint32]*entry),
+		nextID:  1,
+	}
+	tog, _ := shortcuts.Parse("Ctrl+Alt+Space")
+	rel, _ := shortcuts.Parse("Ctrl+Alt+Escape")
+	got := make(chan string, 4)
+	m.entries[tog.String()] = &entry{acc: tog.String(), chord: tog, id: 1, fn: func() { got <- "toggle" }}
+	m.entries[rel.String()] = &entry{acc: rel.String(), chord: rel, id: 2, fn: func() { got <- "release" }}
+	m.rebuildTablesLocked()
+
+	// Matched chord dispatches and asks for suppression.
+	if !m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0) {
+		t.Fatal("toggle chord should match tap event")
+	}
+	select {
+	case name := <-got:
+		if name != "toggle" {
+			t.Fatalf("dispatched %q, want toggle", name)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tap callback did not fire")
+	}
+
+	// Auto-repeat of the held chord is suppressed without re-triggering.
+	if !m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 1) {
+		t.Fatal("repeated chord key-down should still be swallowed")
+	}
+	select {
+	case name := <-got:
+		t.Fatalf("auto-repeat must not trigger %q", name)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Ordinary keys pass through.
+	if m.dispatchTap(0x00, 0, 0) {
+		t.Fatal("plain key must not be suppressed")
+	}
+	if m.dispatchTap(0x31, 0, 0) {
+		t.Fatal("Space without modifiers must not be suppressed")
+	}
+
+	m.dispatchCarbon(2)
+	select {
+	case name := <-got:
+		if name != "release" {
+			t.Fatalf("carbon dispatched %q, want release", name)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("carbon callback did not fire")
+	}
+
+	// Removing the toggle entry (as UpdateShortcuts does) stops both paths.
+	var fired atomic.Int32
+	m.entries[tog.String()].fn = func() { fired.Add(1) }
+	m.rebuildTablesLocked()
+	delete(m.entries, tog.String())
+	m.rebuildTablesLocked()
+	if m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0) {
+		t.Fatal("unregistered chord must not match the tap")
+	}
+	m.dispatchCarbon(1)
+	time.Sleep(20 * time.Millisecond)
+	if fired.Load() != 0 {
+		t.Fatal("unregistered chord must not dispatch")
+	}
+}

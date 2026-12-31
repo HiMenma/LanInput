@@ -156,7 +156,7 @@ tccutil reset ListenEvent app.laninput.sender.dev
 ### 使用说明
 
 - **关闭窗口**：隐藏到菜单栏托盘，不退出应用；从托盘菜单选择「退出 LanInput」彻底退出并释放捕获。
-- **全局热键**：默认 `Ctrl+Option+Space` 切换远程控制，`Ctrl+Option+Esc` 在控制中紧急释放（也可在捕获事件流中识别并释放）。可在控制台快捷键栏点击「自定义」修改切换键与可选的全局释放键（释放键留空则禁用）；配置持久化在 `<数据目录>/shortcuts.json`，保存后立即重新注册，冲突时自动回滚。托盘与界面共用同一状态。
+- **全局热键**：默认 `Ctrl+Option+Space` 切换远程控制，`Ctrl+Option+Esc` 在控制中紧急释放（也可在捕获事件流中识别并释放；按住不放的自动重复只触发一次）。任意前台 App 下以及窗口关闭隐藏到托盘后都能触发：发送端运行会话级 `CGEventTap` 监听（`internal/hotkey`），只匹配配置的组合键并仅吞掉匹配到的按下事件，同时保留 Carbon `RegisterEventHotKey` 作为第二条免权限路径。该监听需要辅助功能权限（无辅助功能时退化为仅监听模式，需要输入监控权限），使默认组合键即使与 macOS「选择上一个输入法」的 `Ctrl+Option+Space` 冲突也能生效；`sender.log` 会记录 `global hotkey watcher active (CGEventTap active|listen-only)`。当其他 App 开启 macOS 安全键盘输入（终端「安全键盘输入」、密码输入框、部分密码管理器）时，macOS 会拦截所有按键，热键与捕获都会暂停；`sender.log` 会在该状态开启和关闭时记录日志。可在控制台快捷键栏点击「自定义」修改切换键与可选的全局释放键（释放键留空则禁用）；配置持久化在 `<数据目录>/shortcuts.json`，保存后立即重新注册，冲突时自动回滚。托盘与界面共用同一状态。
 - **设备名册**：合并 mDNS 发现、手动地址和信任列表。已信任设备离线时仍保留；未配对设备显示「配对」；已连接设备显示「断开」；「移除」对已信任设备需要二次确认（3.2 秒内再点一次）并同时断开连接、删除信任。
 - **键位映射**：可打印字符通过 Unicode 文本注入（`KEYEVENTF_UNICODE`）；`Command` 与 `Control` 都映射为 Windows `Ctrl`（修饰键引用计数），`Option` 映射 `Alt`，`Shift` 映射 `Shift`；非 ANSI 布局、输入法组合、死键、旋转手势不保证；触控板捏合缩放会映射为 Ctrl+滚轮。
 - **断线重连**：会话中断后按 0.5s、1s、2s、4s、5s 封顶退避重连；重连成功不会自动恢复远程控制，需要再次点击开始，避免意外接管。
@@ -404,6 +404,8 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
 | 服务启动失败或 `status` 显示 Stopped | 未以管理员安装、exe 被移动/删除、配置非法、端口被占用、被杀毒软件拦截 | 查看「事件查看器 → Windows 日志 → 系统」和 `service.log`；确认安装时登记的 exe 路径仍存在；检查 `config.json` 端口范围；重新 `install` 前先 `uninstall` |
 | `ctl` 提示拒绝访问或找不到管道 | 不是管理员终端，或服务未启动 | 用「以管理员身份运行」的终端执行；先 `lan-input-service.exe status` 确认服务为 Running |
 | 键卡住或无法停止远程控制 | 连接中断时依赖注入器释放；或需要立即停止捕获 | 在 macOS 按 `Ctrl+Option+Esc`，或点击停止、断开连接；在 Windows 服务模式执行 `ctl pause`；重新开始时发送端会重新同步修饰键状态 |
+| 切到其他 App 后全局热键失效（只在 LanInput 窗口聚焦时有效） | 全局 `CGEventTap` 监听未运行（缺少辅助功能/输入监控权限，或旧版本），仅剩 Carbon 注册时被系统快捷键（如 `Ctrl+Option+Space` 的「选择下一个输入法」）拦截 | 授予辅助功能和输入监控权限，确认 `sender.log` 出现 `global hotkey watcher active (CGEventTap active)`；若只能以 listen-only 运行，请在「自定义」里改用不与系统冲突的组合键 |
+| 切到终端或密码框后热键和捕获都无响应 | 前台 App 开启了 macOS 安全键盘输入（安全键盘输入、密码弹窗、部分密码管理器），系统会拦截所有事件监听与热键 | 关闭该终端的安全键盘输入或切换到普通 App；`sender.log` 会记录安全键盘输入开启与关闭 |
 | 控制中光标被锁定/隐藏，无法操作本机 | 预期行为，远程控制激活时锁定光标 | 按 `Ctrl+Option+Space` 或 `Ctrl+Option+Esc` 释放；退出应用也会恢复光标 |
 | 配对后仍无法发现设备（换网络/IP 变化） | mDNS 不跨网段；手动地址失效 | 使用手动地址并更新；或重置后重新配对 |
 | 服务或交互模式日志位置 | 需要定位根因 | macOS：数据目录下 `sender.log`（默认 `~/Library/Application Support/LanInput`）；Windows 交互：`%LOCALAPPDATA%\LanInput\interactive\interactive.log`；Windows 服务：`C:\ProgramData\LanInput\service.log`、`agent.log` |

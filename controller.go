@@ -23,6 +23,7 @@ import (
 	"laninput/internal/capture"
 	"laninput/internal/clipboard"
 	"laninput/internal/discovery"
+	"laninput/internal/hotkey"
 	"laninput/internal/identity"
 	"laninput/internal/logging"
 	"laninput/internal/multiscreen"
@@ -44,6 +45,15 @@ const (
 	permissionPoll = 750 * time.Millisecond
 	connectTimeout = 10 * time.Second
 	hotkeyDebounce = 400 * time.Millisecond
+)
+
+// Shortcut trigger sources. The captured event stream (CGEventTap created by
+// StartControl) and the global hotkey callbacks (Carbon plus the global
+// CGEventTap watcher) can observe the same physical press, so every source
+// funnels through the same debounce gate.
+const (
+	shortcutSourceGlobal  = "global"
+	shortcutSourceCapture = "capture"
 )
 
 // receiverPausedMessage explains why control cannot start while the receiver
@@ -161,20 +171,26 @@ type Controller struct {
 	regToggle        string
 	regRelease       string
 	lastToggleKey    time.Time
+	lastReleaseKey   time.Time
 	registerHotkey   func(acc string, fn func()) error
 	unregisterHotkey func(acc string)
-	permissions      capture.Permissions
-	captureErr       string
-	discovered       map[string]discovery.Device
-	manual           []string
-	devices          []DeviceView
-	conn             ConnectionView
-	pairing          PairingView
-	lastError        string
-	pairActive       bool
-	pairWaitCh       chan bool
-	pairCancel       context.CancelFunc
-	pairCancelled    bool
+	hotkeyMgr        *hotkey.Manager
+	// now and the action hooks are test seams for the shortcut gate.
+	now           func() time.Time
+	toggleAction  func() error
+	stopAction    func()
+	permissions   capture.Permissions
+	captureErr    string
+	discovered    map[string]discovery.Device
+	manual        []string
+	devices       []DeviceView
+	conn          ConnectionView
+	pairing       PairingView
+	lastError     string
+	pairActive    bool
+	pairWaitCh    chan bool
+	pairCancel    context.CancelFunc
+	pairCancelled bool
 
 	connCancel context.CancelFunc
 	connDone   chan struct{}
@@ -316,6 +332,9 @@ func (c *Controller) start() {
 	if p := c.permissions; !p.Ready() {
 		c.log.Warnf("capture permissions incomplete: accessibility=%v inputMonitoring=%v", p.Accessibility, p.ListenEvents)
 	}
+	if hotkey.SecureInputEnabled() {
+		c.log.Warnf("macOS secure event input is enabled by another app; global hotkeys and capture are blocked until it is turned off")
+	}
 	c.emit()
 }
 
@@ -403,6 +422,9 @@ func (c *Controller) applyPermissions(p capture.Permissions) PermissionsStatus {
 	c.mu.Unlock()
 	if changed {
 		c.emit()
+	}
+	if p.Ready() {
+		c.ensureHotkeyTap()
 	}
 	return st
 }
@@ -1311,6 +1333,9 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 		c.log.Warnf(format, args...)
 		go func() { _ = c.StopControl() }()
 	}
+	// Auto-repeat key-downs from a held chord belong to the same press: only
+	// the first key-down triggers, until the matching key-up arrives.
+	var chordState captureChordState
 	for {
 		select {
 		case <-ctx.Done():
@@ -1319,9 +1344,9 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 			ev := ce.Input
 			// Drain remaining events and stop capture when the release chord or
 			// the toggle chord arrives inside the captured stream (swallowed).
-			if c.matchesReleaseChord(ev) {
-				c.log.Infof("release hotkey pressed (%s)", c.currentShortcuts().Release)
-				go func() { _ = c.StopControl() }()
+			switch captureChordEvent(ev, c.currentToggleChord(), c.currentReleaseChord(), &chordState) {
+			case captureChordRelease:
+				c.triggerReleaseShortcut(shortcutSourceCapture)
 				for {
 					select {
 					case <-ctx.Done():
@@ -1329,10 +1354,8 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 					case <-ch:
 					}
 				}
-			}
-			if c.matchesToggleChord(ev) {
-				c.log.Infof("toggle hotkey pressed during capture (%s)", c.currentShortcuts().Toggle)
-				c.triggerToggleShortcut()
+			case captureChordToggle:
+				c.triggerToggleShortcut(shortcutSourceCapture)
 				for {
 					select {
 					case <-ctx.Done():
@@ -1438,6 +1461,64 @@ func (c *Controller) matchesToggleChord(ev protocol.InputEvent) bool {
 	return ch.Matches(ev)
 }
 
+func (c *Controller) currentToggleChord() shortcuts.Chord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.toggleChord
+}
+
+func (c *Controller) currentReleaseChord() shortcuts.Chord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.releaseChord
+}
+
+// captureChordAction is the hotkey recognized in the captured event stream.
+type captureChordAction int
+
+const (
+	captureChordNone captureChordAction = iota
+	captureChordToggle
+	captureChordRelease
+)
+
+// captureChordState tracks held chords inside the captured stream so
+// auto-repeated key-down events from one press trigger only once.
+type captureChordState struct {
+	toggleHeld  bool
+	releaseHeld bool
+}
+
+// captureChordEvent classifies one captured event. Key-up events release the
+// matching latch; a held chord's key-down repeat is ignored.
+func captureChordEvent(ev protocol.InputEvent, toggle, release shortcuts.Chord, st *captureChordState) captureChordAction {
+	if ev.Kind == protocol.KindKeyUp {
+		code := protocol.Key(ev.Code)
+		if toggle.Code != 0 && code == toggle.Code {
+			st.toggleHeld = false
+		}
+		if release.Code != 0 && code == release.Code {
+			st.releaseHeld = false
+		}
+		return captureChordNone
+	}
+	if release.Matches(ev) {
+		if st.releaseHeld {
+			return captureChordNone
+		}
+		st.releaseHeld = true
+		return captureChordRelease
+	}
+	if toggle.Matches(ev) {
+		if st.toggleHeld {
+			return captureChordNone
+		}
+		st.toggleHeld = true
+		return captureChordToggle
+	}
+	return captureChordNone
+}
+
 // GetShortcuts returns the current hotkey configuration.
 func (c *Controller) GetShortcuts() ShortcutInfo {
 	return c.currentShortcuts()
@@ -1505,14 +1586,18 @@ func (c *Controller) applyShortcutsConfig(cfg shortcuts.Config) {
 // from App.WhenReady once the MyGo backend is running.
 func (c *Controller) startGlobalShortcuts() {
 	c.mu.Lock()
-	if c.registerHotkey == nil {
-		c.registerHotkey = mygo.GlobalShortcut.Register
+	if c.registerHotkey == nil || c.unregisterHotkey == nil {
+		mgr := hotkey.New(c.log)
+		c.hotkeyMgr = mgr
+		c.registerHotkey = mgr.Register
+		c.unregisterHotkey = mgr.Unregister
 	}
-	if c.unregisterHotkey == nil {
-		c.unregisterHotkey = mygo.GlobalShortcut.Unregister
-	}
+	mgr := c.hotkeyMgr
 	cfg := c.shortcuts
 	c.mu.Unlock()
+	if mgr != nil {
+		mgr.Start()
+	}
 
 	if err := c.applyShortcutRegistration(shortcuts.Config{}, cfg); err != nil {
 		c.log.Warnf("register configured shortcuts failed (%v); falling back to defaults", err)
@@ -1524,7 +1609,21 @@ func (c *Controller) startGlobalShortcuts() {
 			c.applyShortcutsConfig(def)
 			c.mu.Unlock()
 			c.emit()
+			c.log.Infof("global shortcuts registered: toggle=%s release=%s", def.Toggle, displayRelease(def.Release))
 		}
+	} else {
+		c.log.Infof("global shortcuts registered: toggle=%s release=%s", cfg.Toggle, displayRelease(cfg.Release))
+	}
+}
+
+// ensureHotkeyTap retries starting the global CGEventTap watcher once macOS
+// permissions allow it.
+func (c *Controller) ensureHotkeyTap() {
+	c.mu.Lock()
+	mgr := c.hotkeyMgr
+	c.mu.Unlock()
+	if mgr != nil {
+		mgr.EnsureTap()
 	}
 }
 
@@ -1532,17 +1631,21 @@ func (c *Controller) startGlobalShortcuts() {
 func (c *Controller) stopGlobalShortcuts() {
 	c.mu.Lock()
 	unreg := c.unregisterHotkey
+	mgr := c.hotkeyMgr
+	c.hotkeyMgr = nil
 	tog, rel := c.regToggle, c.regRelease
 	c.regToggle, c.regRelease = "", ""
 	c.mu.Unlock()
-	if unreg == nil {
-		return
+	if unreg != nil {
+		if tog != "" {
+			unreg(tog)
+		}
+		if rel != "" {
+			unreg(rel)
+		}
 	}
-	if tog != "" {
-		unreg(tog)
-	}
-	if rel != "" {
-		unreg(rel)
+	if mgr != nil {
+		mgr.Close()
 	}
 }
 
@@ -1601,46 +1704,94 @@ func (c *Controller) applyShortcutRegistration(prev, next shortcuts.Config) erro
 
 func (c *Controller) registerPair(cfg shortcuts.Config, reg func(string, func()) error) (string, string, error) {
 	tog := cfg.Toggle
-	if err := reg(tog, func() { c.triggerToggleShortcut() }); err != nil {
+	if err := reg(tog, func() { c.triggerToggleShortcut(shortcutSourceGlobal) }); err != nil {
 		return "", "", fmt.Errorf("切换热键 %s 注册失败（可能被系统或其他应用占用）：%w", tog, err)
 	}
 	var rel string
 	if cfg.Release != "" {
 		rel = cfg.Release
-		if err := reg(rel, func() { c.triggerReleaseShortcut() }); err != nil {
+		if err := reg(rel, func() { c.triggerReleaseShortcut(shortcutSourceGlobal) }); err != nil {
 			return tog, "", fmt.Errorf("释放热键 %s 注册失败（可能被系统或其他应用占用）：%w", rel, err)
 		}
 	}
 	return tog, rel, nil
 }
 
-func (c *Controller) triggerToggleShortcut() {
+// nowTime is the clock used by the shortcut debounce; tests can replace it.
+func (c *Controller) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// triggerToggleShortcut is the single entry point for the toggle chord from
+// every path (Carbon callback, global CGEventTap watcher, captured stream).
+// It applies one leading-edge debounce shared by all sources so a single
+// physical press triggers at most one state change. It reports whether the
+// trigger was accepted.
+func (c *Controller) triggerToggleShortcut(source string) bool {
 	c.mu.Lock()
-	now := time.Now()
-	if now.Sub(c.lastToggleKey) < hotkeyDebounce {
+	now := c.nowTime()
+	if !c.lastToggleKey.IsZero() && now.Sub(c.lastToggleKey) < hotkeyDebounce {
 		c.mu.Unlock()
-		return
+		return false
 	}
 	c.lastToggleKey = now
 	tog := c.shortcuts.Toggle
+	action := c.toggleAction
 	c.mu.Unlock()
+
+	if source == shortcutSourceCapture {
+		c.log.Infof("toggle hotkey pressed during capture (%s)", tog)
+	} else {
+		c.log.Infof("toggle hotkey pressed (%s)", tog)
+	}
 	go func() {
+		if action != nil {
+			_ = action()
+			return
+		}
 		if err := c.ToggleControl(); err != nil {
 			c.log.Infof("hotkey %s: %v", tog, err)
 		}
 	}()
+	return true
 }
 
-func (c *Controller) triggerReleaseShortcut() {
+// triggerReleaseShortcut is the single entry point for the release chord from
+// every path. Like the toggle chord it debounces across sources, and it only
+// acts while capturing. It reports whether the release was accepted.
+func (c *Controller) triggerReleaseShortcut(source string) bool {
 	c.mu.Lock()
 	capturing := c.capturing
 	rel := c.shortcuts.Release
-	c.mu.Unlock()
 	if !capturing {
-		return
+		c.mu.Unlock()
+		return false
 	}
-	c.log.Infof("release hotkey pressed (%s)", rel)
-	go func() { _ = c.StopControl() }()
+	now := c.nowTime()
+	if !c.lastReleaseKey.IsZero() && now.Sub(c.lastReleaseKey) < hotkeyDebounce {
+		c.mu.Unlock()
+		return false
+	}
+	c.lastReleaseKey = now
+	action := c.stopAction
+	c.mu.Unlock()
+
+	if source == shortcutSourceCapture {
+		c.log.Infof("release hotkey pressed during capture (%s)", rel)
+	} else {
+		c.log.Infof("release hotkey pressed (%s)", rel)
+	}
+	go func() {
+		if action != nil {
+			action()
+			return
+		}
+		_ = c.StopControl()
+	}()
+	return true
 }
 
 // ToggleControl starts control when connected or stops it when active.
@@ -1751,6 +1902,7 @@ func (c *Controller) refreshOnlineLocked() bool {
 func (c *Controller) permissionLoop(ctx context.Context) {
 	ticker := time.NewTicker(permissionPoll)
 	defer ticker.Stop()
+	prevSecure := hotkey.SecureInputEnabled()
 	for {
 		select {
 		case <-ctx.Done():
@@ -1759,22 +1911,33 @@ func (c *Controller) permissionLoop(ctx context.Context) {
 			p := capture.CheckPermissions()
 			c.mu.Lock()
 			before := c.permissions
-			if p == before {
-				c.mu.Unlock()
-				continue
-			}
-			c.permissions = p
-			if p.Ready() && c.captureErr != "" {
-				c.captureErr = ""
+			changed := p != before
+			if changed {
+				c.permissions = p
+				if p.Ready() && c.captureErr != "" {
+					c.captureErr = ""
+				}
 			}
 			c.mu.Unlock()
-			c.emit()
-			if p.Ready() != before.Ready() {
-				if p.Ready() {
-					c.log.Infof("capture permissions granted")
-				} else {
-					c.log.Warnf("capture permissions incomplete: accessibility=%v inputMonitoring=%v", p.Accessibility, p.ListenEvents)
+			if changed {
+				c.emit()
+				if p.Ready() != before.Ready() {
+					if p.Ready() {
+						c.log.Infof("capture permissions granted")
+						c.ensureHotkeyTap()
+					} else {
+						c.log.Warnf("capture permissions incomplete: accessibility=%v inputMonitoring=%v", p.Accessibility, p.ListenEvents)
+					}
 				}
+			}
+			if secure := hotkey.SecureInputEnabled(); secure != prevSecure {
+				prevSecure = secure
+				if secure {
+					c.log.Warnf("macOS secure event input is enabled by another app; global hotkeys and capture are blocked until it is turned off")
+				} else {
+					c.log.Infof("macOS secure event input is off; global hotkeys are available again")
+				}
+				c.ensureHotkeyTap()
 			}
 		}
 	}
