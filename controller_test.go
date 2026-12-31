@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"laninput/internal/capture"
 	"laninput/internal/discovery"
 	"laninput/internal/identity"
 	"laninput/internal/logging"
@@ -590,13 +591,17 @@ func TestCaptureChordEventIgnoresAutoRepeat(t *testing.T) {
 		t.Fatalf("first toggle key-down = %v, want toggle", got)
 	}
 	for i := 0; i < 3; i++ {
-		if got := captureChordEvent(toggleDown, tog, rel, &st); got != captureChordNone {
-			t.Fatalf("auto-repeat key-down #%d = %v, want none", i, got)
+		if got := captureChordEvent(toggleDown, tog, rel, &st); got != captureChordSwallow {
+			t.Fatalf("auto-repeat key-down #%d = %v, want swallow", i, got)
 		}
 	}
 	toggleUp := protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeySpace), Mods: protocol.ModCtrl | protocol.ModAlt}
+	if got := captureChordEvent(toggleUp, tog, rel, &st); got != captureChordSwallow {
+		t.Fatalf("held toggle key-up = %v, want swallow", got)
+	}
+	// A stray key-up without a held chord passes through.
 	if got := captureChordEvent(toggleUp, tog, rel, &st); got != captureChordNone {
-		t.Fatalf("toggle key-up = %v, want none", got)
+		t.Fatalf("unheld toggle key-up = %v, want none", got)
 	}
 	if got := captureChordEvent(toggleDown, tog, rel, &st); got != captureChordToggle {
 		t.Fatalf("toggle key-down after release = %v, want toggle", got)
@@ -606,17 +611,293 @@ func TestCaptureChordEventIgnoresAutoRepeat(t *testing.T) {
 	if got := captureChordEvent(releaseDown, tog, rel, &st); got != captureChordRelease {
 		t.Fatalf("release key-down = %v, want release", got)
 	}
-	if got := captureChordEvent(releaseDown, tog, rel, &st); got != captureChordNone {
-		t.Fatalf("release auto-repeat = %v, want none", got)
+	if got := captureChordEvent(releaseDown, tog, rel, &st); got != captureChordSwallow {
+		t.Fatalf("release auto-repeat = %v, want swallow", got)
 	}
 	releaseUp := protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeyEscape), Mods: protocol.ModCtrl | protocol.ModAlt}
-	captureChordEvent(releaseUp, tog, rel, &st)
+	if got := captureChordEvent(releaseUp, tog, rel, &st); got != captureChordSwallow {
+		t.Fatalf("held release key-up = %v, want swallow", got)
+	}
 	if got := captureChordEvent(releaseDown, tog, rel, &st); got != captureChordRelease {
 		t.Fatalf("release key-down after key-up = %v, want release", got)
 	}
 
 	if got := captureChordEvent(protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyA)}, tog, rel, &st); got != captureChordNone {
 		t.Fatalf("plain key = %v, want none", got)
+	}
+	// A disabled release chord (empty accelerator) never matches.
+	var disabled shortcuts.Chord
+	if got := captureChordEvent(releaseDown, tog, disabled, &st); got != captureChordNone {
+		t.Fatalf("disabled release chord = %v, want none", got)
+	}
+}
+
+// fakePumpSession records what inputPump forwards and signals each sent event
+// so tests can synchronize on processing instead of sleeping.
+type fakePumpSession struct {
+	mu     sync.Mutex
+	sent   []protocol.InputEvent
+	active []bool
+	notify chan protocol.InputEvent
+}
+
+func newFakePumpSession() *fakePumpSession {
+	return &fakePumpSession{notify: make(chan protocol.InputEvent, 64)}
+}
+
+func (f *fakePumpSession) SetActive(on bool) error {
+	f.mu.Lock()
+	f.active = append(f.active, on)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakePumpSession) SendInput(ev protocol.InputEvent) error {
+	f.mu.Lock()
+	f.sent = append(f.sent, ev)
+	f.mu.Unlock()
+	f.notify <- ev
+	return nil
+}
+
+func (f *fakePumpSession) snapshot() []protocol.InputEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]protocol.InputEvent, len(f.sent))
+	copy(out, f.sent)
+	return out
+}
+
+func (f *fakePumpSession) waitEvent(t *testing.T, kind protocol.EventKind, code protocol.Key) protocol.InputEvent {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-f.notify:
+			if ev.Kind == kind && protocol.Key(ev.Code) == code {
+				return ev
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for event kind=%d code=%d; sent=%v", kind, code, f.snapshot())
+		}
+	}
+}
+
+func toggleDownEvent() capture.Event {
+	return capture.Event{Input: protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeySpace), Mods: protocol.ModCtrl | protocol.ModAlt}}
+}
+
+func toggleUpEvent() capture.Event {
+	return capture.Event{Input: protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeySpace), Mods: protocol.ModCtrl | protocol.ModAlt}}
+}
+
+func plainKeyDown(code protocol.Key) capture.Event {
+	return capture.Event{Input: protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(code)}}
+}
+
+func startInputPump(t *testing.T, c *Controller, sess pumpSession) (ch chan capture.Event, cancel context.CancelFunc, done chan struct{}) {
+	t.Helper()
+	ch = make(chan capture.Event, 64)
+	ctx, cancel := context.WithCancel(context.Background())
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		c.inputPump(ctx, sess, ch, nil, nil, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("inputPump did not exit")
+		}
+	})
+	return ch, cancel, done
+}
+
+func waitToggle(t *testing.T, toggles <-chan struct{}, want int) {
+	t.Helper()
+	for i := 0; i < want; i++ {
+		select {
+		case <-toggles:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("toggle #%d did not trigger", i+1)
+		}
+	}
+}
+
+func TestInputPumpDebouncedChordDoesNotStall(t *testing.T) {
+	c := newTestControllerForShortcuts(t)
+	clock := time.Unix(3000, 0)
+	c.now = func() time.Time { return clock }
+	toggles := make(chan struct{}, 8)
+	c.toggleAction = func() error { toggles <- struct{}{}; return nil }
+
+	sess := newFakePumpSession()
+	ch, cancel, done := startInputPump(t, c, sess)
+
+	// Pre-arm the debounce: a toggle 100ms ago suppresses the next press.
+	c.mu.Lock()
+	c.lastToggleKey = clock.Add(-100 * time.Millisecond)
+	c.mu.Unlock()
+
+	ch <- toggleDownEvent()
+	ch <- toggleUpEvent()
+	ch <- capture.Event{Input: protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeyLeftCtrl), Mods: protocol.ModCtrl}}
+	ch <- plainKeyDown(protocol.KeyA)
+
+	// The rejected chord key-down is swallowed; the plain key that follows is
+	// forwarded normally, proving the pump did not enter an endless drain.
+	sess.waitEvent(t, protocol.KindKeyDown, protocol.KeyA)
+	select {
+	case <-toggles:
+		t.Fatal("debounced toggle must not trigger")
+	case <-time.After(100 * time.Millisecond):
+	}
+	for _, ev := range sess.snapshot() {
+		if ev.Kind == protocol.KindKeyDown && protocol.Key(ev.Code) == protocol.KeySpace {
+			t.Fatalf("chord key-down must be swallowed, sent=%v", sess.snapshot())
+		}
+	}
+
+	// Advancing past the debounce window allows the next press to trigger.
+	clock = clock.Add(hotkeyDebounce + time.Millisecond)
+	ch <- toggleDownEvent()
+	waitToggle(t, toggles, 1)
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inputPump did not exit after cancel")
+	}
+}
+
+func TestInputPumpDrainTimeoutResumesForwarding(t *testing.T) {
+	c := newTestControllerForShortcuts(t)
+	clock := time.Unix(4000, 0)
+	c.now = func() time.Time { return clock }
+	c.drainTimeout = 30 * time.Millisecond
+	// Accepted trigger whose action does not cancel the pump context (like
+	// ToggleControl returning an error).
+	c.toggleAction = func() error { return nil }
+
+	sess := newFakePumpSession()
+	ch, cancel, done := startInputPump(t, c, sess)
+
+	ch <- toggleDownEvent()
+	// Queued while the pump is draining after the accepted trigger.
+	ch <- toggleUpEvent()
+	ch <- plainKeyDown(protocol.KeyA)
+	// Let the fallback drain timeout expire, then send another key: it must be
+	// forwarded, proving the pump resumed instead of swallowing forever.
+	time.Sleep(150 * time.Millisecond)
+	ch <- plainKeyDown(protocol.KeyB)
+	sess.waitEvent(t, protocol.KindKeyDown, protocol.KeyB)
+
+	for _, ev := range sess.snapshot() {
+		if ev.Kind == protocol.KindKeyDown && protocol.Key(ev.Code) == protocol.KeyA {
+			t.Fatalf("key queued during drain must be discarded, sent=%v", sess.snapshot())
+		}
+		if ev.Kind == protocol.KindKeyDown && protocol.Key(ev.Code) == protocol.KeySpace {
+			t.Fatalf("chord key-down must be swallowed, sent=%v", sess.snapshot())
+		}
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inputPump did not exit after cancel")
+	}
+}
+
+func TestInputPumpAcceptedToggleStopsOnContextCancel(t *testing.T) {
+	c := newTestControllerForShortcuts(t)
+	clock := time.Unix(5000, 0)
+	c.now = func() time.Time { return clock }
+	toggles := make(chan struct{}, 4)
+	sess := newFakePumpSession()
+	ch := make(chan capture.Event, 16)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	c.toggleAction = func() error {
+		toggles <- struct{}{}
+		cancel() // simulates StopControl cancelling the pump context
+		return nil
+	}
+	go func() {
+		defer close(done)
+		c.inputPump(ctx, sess, ch, nil, nil, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("inputPump did not exit")
+		}
+	})
+
+	ch <- toggleDownEvent()
+	waitToggle(t, toggles, 1)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inputPump did not exit after the accepted trigger cancelled its context")
+	}
+	if sent := sess.snapshot(); len(sent) != 0 {
+		t.Fatalf("accepted chord press must not forward anything, sent=%v", sent)
+	}
+}
+
+func TestInputPumpLatchIgnoresAutoRepeat(t *testing.T) {
+	c := newTestControllerForShortcuts(t)
+	clock := time.Unix(6000, 0)
+	c.now = func() time.Time { return clock }
+	c.drainTimeout = 30 * time.Millisecond
+	toggles := make(chan struct{}, 8)
+	c.toggleAction = func() error { toggles <- struct{}{}; return nil }
+
+	sess := newFakePumpSession()
+	ch, cancel, done := startInputPump(t, c, sess)
+
+	// First press triggers and drains briefly (the action does not stop the
+	// pump). Wait for the drain window to end.
+	ch <- toggleDownEvent()
+	waitToggle(t, toggles, 1)
+	time.Sleep(120 * time.Millisecond)
+
+	// Auto-repeat key-downs of the held chord are swallowed even after the
+	// debounce window, and never forwarded to the remote.
+	clock = clock.Add(hotkeyDebounce + time.Millisecond)
+	ch <- toggleDownEvent()
+	ch <- plainKeyDown(protocol.KeyA)
+	sess.waitEvent(t, protocol.KindKeyDown, protocol.KeyA)
+	select {
+	case <-toggles:
+		t.Fatal("auto-repeat key-down must not trigger a second toggle")
+	case <-time.After(100 * time.Millisecond):
+	}
+	for _, ev := range sess.snapshot() {
+		if ev.Kind == protocol.KindKeyDown && protocol.Key(ev.Code) == protocol.KeySpace {
+			t.Fatalf("auto-repeat chord key-down must be swallowed, sent=%v", sess.snapshot())
+		}
+	}
+
+	// Releasing the chord clears the latch; a later press triggers again.
+	ch <- toggleUpEvent()
+	ch <- plainKeyDown(protocol.KeyB)
+	sess.waitEvent(t, protocol.KindKeyDown, protocol.KeyB)
+	clock = clock.Add(hotkeyDebounce + time.Millisecond)
+	ch <- toggleDownEvent()
+	waitToggle(t, toggles, 1)
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inputPump did not exit after cancel")
 	}
 }
 

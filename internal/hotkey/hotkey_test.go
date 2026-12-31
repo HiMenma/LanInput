@@ -1,6 +1,7 @@
 package hotkey
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -222,6 +223,172 @@ func TestManagerRegisterUpdateUnregisterLifecycle(t *testing.T) {
 	}
 }
 
+func TestManagerDoesNotHoldLockAcrossOSRegistration(t *testing.T) {
+	origInstall, origReg, origUnreg, origTap := osInstallHandler, osRegister, osUnregister, osWatchTap
+	defer func() {
+		osInstallHandler, osRegister, osUnregister, osWatchTap = origInstall, origReg, origUnreg, origTap
+	}()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var unregMu sync.Mutex
+	var unregs []uintptr
+	osInstallHandler = func() error { return nil }
+	osRegister = func(uint16, uint32, uint32) (uintptr, int32) {
+		close(entered)
+		<-release
+		return 4242, 0
+	}
+	osUnregister = func(ref uintptr) int32 {
+		unregMu.Lock()
+		unregs = append(unregs, ref)
+		unregMu.Unlock()
+		return 0
+	}
+	osWatchTap = func(_ <-chan struct{}, setup chan<- tapSetup, exited chan<- struct{}) {
+		go func() { defer close(exited); setup <- tapSetup{err: ErrUnsupported} }()
+	}
+
+	m := New(nil)
+	defer m.Close()
+	m.Start()
+
+	regDone := make(chan error, 1)
+	go func() {
+		regDone <- m.Register("Ctrl+Alt+Space", func() {})
+	}()
+	<-entered
+
+	// While the OS registration round trip is in flight, m.mu must not be
+	// held: Unregister and Close must complete without waiting for it.
+	unregDone := make(chan struct{})
+	go func() {
+		m.Unregister("Ctrl+Alt+Space")
+		close(unregDone)
+	}()
+	select {
+	case <-unregDone:
+	case <-time.After(time.Second):
+		t.Fatal("Unregister blocked while an OS registration was in flight")
+	}
+	close(release)
+	if err := <-regDone; err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	// The entry was unregistered while in flight, so the ref created by the
+	// late OS registration must be released and nothing may stay bound.
+	unregMu.Lock()
+	got := append([]uintptr(nil), unregs...)
+	unregMu.Unlock()
+	if len(got) != 1 || got[0] != 4242 {
+		t.Fatalf("unregisters = %v, want [4242]", got)
+	}
+	if m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0) {
+		t.Fatal("entry unregistered during registration must not stay bound")
+	}
+	m.mu.Lock()
+	entries, byID := len(m.entries), len(m.byID)
+	m.mu.Unlock()
+	if entries != 0 || byID != 0 {
+		t.Fatalf("leftover entries=%d byID=%d", entries, byID)
+	}
+}
+
+func TestManagerConcurrentRegisterUnregisterClose(t *testing.T) {
+	origInstall, origReg, origUnreg, origTap := osInstallHandler, osRegister, osUnregister, osWatchTap
+	defer func() {
+		osInstallHandler, osRegister, osUnregister, osWatchTap = origInstall, origReg, origUnreg, origTap
+	}()
+
+	var regMu sync.Mutex
+	var regs, unregs int
+	var nextRef uintptr
+	osInstallHandler = func() error {
+		time.Sleep(5 * time.Millisecond)
+		return nil
+	}
+	osRegister = func(uint16, uint32, uint32) (uintptr, int32) {
+		time.Sleep(10 * time.Millisecond)
+		regMu.Lock()
+		nextRef++
+		ref := nextRef
+		regs++
+		regMu.Unlock()
+		return ref, 0
+	}
+	osUnregister = func(uintptr) int32 {
+		time.Sleep(10 * time.Millisecond)
+		regMu.Lock()
+		unregs++
+		regMu.Unlock()
+		return 0
+	}
+	osWatchTap = func(_ <-chan struct{}, setup chan<- tapSetup, exited chan<- struct{}) {
+		go func() { defer close(exited); setup <- tapSetup{err: ErrUnsupported} }()
+	}
+
+	m := New(nil)
+	m.Start()
+
+	accs := []string{"Ctrl+Alt+Space", "Ctrl+Alt+Escape", "Ctrl+Alt+Shift+F18", "Ctrl+Alt+Shift+F19"}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				acc := accs[(g+i)%len(accs)]
+				if i%3 == 0 {
+					m.Unregister(acc)
+				} else {
+					_ = m.Register(acc, func() {})
+				}
+				m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0)
+				m.dispatchCarbon(uint32(i + 1))
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Registrations racing with Close must not leave OS refs behind.
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			_ = m.Register(accs[g%len(accs)], func() {})
+			m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0)
+		}(g)
+	}
+	m.Close()
+	wg.Wait()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		regMu.Lock()
+		r, u := regs, unregs
+		regMu.Unlock()
+		if u == r {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("leaked OS registrations: registered=%d unregistered=%d", r, u)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	m.mu.Lock()
+	entries, byID := len(m.entries), len(m.byID)
+	m.mu.Unlock()
+	if entries != 0 || byID != 0 {
+		t.Fatalf("leftover entries=%d byID=%d after Close", entries, byID)
+	}
+	if m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0) {
+		t.Fatal("tap table must be empty after Close")
+	}
+	m.dispatchCarbon(1)
+}
+
 func TestManagerTablesTrackRegistrationChanges(t *testing.T) {
 	m := &Manager{
 		entries: make(map[string]*entry),
@@ -231,8 +398,8 @@ func TestManagerTablesTrackRegistrationChanges(t *testing.T) {
 	tog, _ := shortcuts.Parse("Ctrl+Alt+Space")
 	rel, _ := shortcuts.Parse("Ctrl+Alt+Escape")
 	got := make(chan string, 4)
-	m.entries[tog.String()] = &entry{acc: tog.String(), chord: tog, id: 1, fn: func() { got <- "toggle" }}
-	m.entries[rel.String()] = &entry{acc: rel.String(), chord: rel, id: 2, fn: func() { got <- "release" }}
+	m.entries[tog.String()] = &entry{acc: tog.String(), chord: tog, id: 1, fn: func() { got <- "toggle" }, ready: true}
+	m.entries[rel.String()] = &entry{acc: rel.String(), chord: rel, id: 2, fn: func() { got <- "release" }, ready: true}
 	m.rebuildTablesLocked()
 
 	// Matched chord dispatches and asks for suppression.

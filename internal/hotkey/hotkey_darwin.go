@@ -85,12 +85,20 @@ func osTapRun(stop <-chan struct{}, setup chan<- tapSetup, exited chan<- struct{
 
 //export goHotkeyCarbon
 func goHotkeyCarbon(id C.uint32_t) {
-	activeManager.Load().dispatchCarbon(uint32(id))
+	m := activeManager.Load()
+	if m == nil {
+		return
+	}
+	m.dispatchCarbon(uint32(id))
 }
 
 //export goHotkeyTapKey
 func goHotkeyTapKey(code C.uint32_t, flags C.uint64_t, autorepeat C.uint32_t) C.int32_t {
-	if activeManager.Load().dispatchTap(uint16(code), uint64(flags), uint32(autorepeat)) {
+	m := activeManager.Load()
+	if m == nil {
+		return 0
+	}
+	if m.dispatchTap(uint16(code), uint64(flags), uint32(autorepeat)) {
 		return 1
 	}
 	return 0
@@ -98,5 +106,9 @@ func goHotkeyTapKey(code C.uint32_t, flags C.uint64_t, autorepeat C.uint32_t) C.
 
 //export goHotkeyTapDisabled
 func goHotkeyTapDisabled(typ C.uint32_t) {
-	activeManager.Load().tapDisabled(uint32(typ))
+	m := activeManager.Load()
+	if m == nil {
+		return
+	}
+	m.tapDisabled(uint32(typ))
 }

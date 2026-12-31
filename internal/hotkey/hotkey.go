@@ -51,6 +51,10 @@ type entry struct {
 	fn    func()
 	id    uint32
 	ref   uintptr
+	// ready is set once the Carbon registration succeeded and the entry is
+	// published in the callback tables. Entries still waiting for the OS
+	// registration round trip stay unready and never match callbacks.
+	ready bool
 }
 
 // activeManager receives callbacks from the C event handlers. There is one
@@ -178,6 +182,10 @@ func (m *Manager) TapMode() string {
 // Register binds accelerator acc to fn. The accelerator uses the shortcuts
 // package syntax (for example "Ctrl+Alt+Space"). Registration with Carbon is
 // attempted first; an OS error is returned so the caller can roll back.
+//
+// The OS registration runs without holding m.mu: on macOS it dispatches
+// synchronously to the main thread, and a Carbon callback or another caller
+// on the main thread waiting for m.mu would otherwise deadlock.
 func (m *Manager) Register(acc string, fn func()) error {
 	ch, err := shortcuts.Parse(acc)
 	if err != nil {
@@ -192,36 +200,81 @@ func (m *Manager) Register(acc string, fn func()) error {
 	}
 	canon := ch.String()
 
+	// Reserve the accelerator under the lock. A concurrent Register for the
+	// same accelerator updates the callback of the reservation and returns;
+	// the owner publishes the entry once the OS call completes.
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return errors.New("hotkey: manager closed")
 	}
 	if cur, ok := m.entries[canon]; ok {
 		cur.fn = fn
-		m.rebuildTablesLocked()
+		if cur.ready {
+			m.rebuildTablesLocked()
+		}
+		m.mu.Unlock()
 		return nil
 	}
-	if !m.handlerInstalled {
-		if err := osInstallHandler(); err != nil {
-			return fmt.Errorf("hotkey: install event handler: %w", err)
-		}
-		m.handlerInstalled = true
-	}
+	needInstall := !m.handlerInstalled
 	id := m.nextID
-	ref, status := osRegister(code, chordCarbonMods(ch), id)
-	if status != 0 {
-		return fmt.Errorf("hotkey: register %s failed (OSStatus %d)", canon, status)
-	}
 	m.nextID++
-	e := &entry{acc: canon, chord: ch, fn: fn, id: id, ref: ref}
+	e := &entry{acc: canon, chord: ch, fn: fn, id: id}
 	m.entries[canon] = e
 	m.byID[id] = e
+	m.mu.Unlock()
+
+	fail := func(err error) error {
+		m.mu.Lock()
+		if m.entries[canon] == e {
+			delete(m.entries, canon)
+			delete(m.byID, id)
+			m.rebuildTablesLocked()
+		}
+		m.mu.Unlock()
+		return err
+	}
+
+	if needInstall {
+		if err := osInstallHandler(); err != nil {
+			return fail(fmt.Errorf("hotkey: install event handler: %w", err))
+		}
+		m.mu.Lock()
+		m.handlerInstalled = true
+		m.mu.Unlock()
+	}
+	ref, status := osRegister(code, chordCarbonMods(ch), id)
+	if status != 0 {
+		return fail(fmt.Errorf("hotkey: register %s failed (OSStatus %d)", canon, status))
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		if m.entries[canon] == e {
+			delete(m.entries, canon)
+			delete(m.byID, id)
+			m.rebuildTablesLocked()
+		}
+		m.mu.Unlock()
+		osUnregister(ref)
+		return errors.New("hotkey: manager closed")
+	}
+	if m.entries[canon] != e {
+		// Unregistered (or closed) while the OS call was in flight; drop the
+		// OS registration this call just created.
+		m.mu.Unlock()
+		osUnregister(ref)
+		return nil
+	}
+	e.ref = ref
+	e.ready = true
 	m.rebuildTablesLocked()
+	m.mu.Unlock()
 	return nil
 }
 
-// Unregister removes the hotkey bound to acc from both callback paths.
+// Unregister removes the hotkey bound to acc from both callback paths. The OS
+// unregistration runs without holding m.mu.
 func (m *Manager) Unregister(acc string) {
 	ch, err := shortcuts.Parse(acc)
 	if err != nil {
@@ -236,12 +289,13 @@ func (m *Manager) Unregister(acc string) {
 		m.rebuildTablesLocked()
 	}
 	m.mu.Unlock()
-	if e != nil && e.ref != 0 {
+	if e != nil && e.ready && e.ref != 0 {
 		osUnregister(e.ref)
 	}
 }
 
-// Close stops the watcher and releases every hotkey still registered.
+// Close stops the watcher and releases every hotkey still registered. The OS
+// unregistrations run without holding m.mu.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	if m.closed {
@@ -251,9 +305,11 @@ func (m *Manager) Close() {
 	m.closed = true
 	stop, done := m.tapStop, m.tapDone
 	m.tapStop, m.tapDone, m.tapMode = nil, nil, ""
-	entries := make([]*entry, 0, len(m.entries))
+	var refs []uintptr
 	for _, e := range m.entries {
-		entries = append(entries, e)
+		if e.ready && e.ref != 0 {
+			refs = append(refs, e.ref)
+		}
 	}
 	m.entries = make(map[string]*entry)
 	m.byID = make(map[uint32]*entry)
@@ -266,10 +322,8 @@ func (m *Manager) Close() {
 			<-done
 		}
 	}
-	for _, e := range entries {
-		if e.ref != 0 {
-			osUnregister(e.ref)
-		}
+	for _, ref := range refs {
+		osUnregister(ref)
 	}
 	if activeManager.Load() == m {
 		activeManager.Store(nil)
@@ -277,11 +331,15 @@ func (m *Manager) Close() {
 }
 
 // rebuildTablesLocked publishes immutable lookup tables for the C callbacks.
+// Only entries whose Carbon registration has completed are published.
 // Callers must hold m.mu.
 func (m *Manager) rebuildTablesLocked() {
 	tt := make(tapTable, len(m.entries))
 	ct := make(carbonTable, len(m.entries))
 	for _, e := range m.entries {
+		if !e.ready {
+			continue
+		}
 		code, ok := chordKeyCode(e.chord)
 		if !ok {
 			continue

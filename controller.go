@@ -176,9 +176,11 @@ type Controller struct {
 	unregisterHotkey func(acc string)
 	hotkeyMgr        *hotkey.Manager
 	// now and the action hooks are test seams for the shortcut gate.
-	now           func() time.Time
-	toggleAction  func() error
-	stopAction    func()
+	now          func() time.Time
+	toggleAction func() error
+	stopAction   func()
+	// drainTimeout overrides defaultShortcutDrainTimeout in tests.
+	drainTimeout  time.Duration
 	permissions   capture.Permissions
 	captureErr    string
 	discovered    map[string]discovery.Device
@@ -1328,7 +1330,47 @@ func (c *Controller) stopControlLocked(deactivate bool) error {
 	return nil
 }
 
-func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-chan capture.Event, tap *capture.Tap, ms *multiscreen.Machine, suppress *atomic.Bool) {
+// pumpSession is the subset of *sender.Session that inputPump needs. Tests
+// drive the real pump loop with a fake implementation.
+type pumpSession interface {
+	SetActive(bool) error
+	SendInput(protocol.InputEvent) error
+}
+
+var _ pumpSession = (*sender.Session)(nil)
+
+// defaultShortcutDrainTimeout bounds how long inputPump waits for an accepted
+// shortcut trigger to cancel its context before it resumes forwarding events.
+const defaultShortcutDrainTimeout = 750 * time.Millisecond
+
+// drainBeforeStop discards queued captured events after an accepted shortcut
+// trigger while waiting for StopControl to cancel the pump context, so no
+// stray keys reach the remote during teardown. Key-up events still clear the
+// chord latch so state stays consistent if the drain times out. It returns
+// true when the pump context was cancelled (the pump should exit) and false
+// after the fallback timeout when the stop did not happen (for example
+// ToggleControl returned an error), so the pump resumes normal forwarding
+// instead of silently swallowing input.
+func (c *Controller) drainBeforeStop(ctx context.Context, ch <-chan capture.Event, chordState *captureChordState) bool {
+	timeout := c.drainTimeout
+	if timeout <= 0 {
+		timeout = defaultShortcutDrainTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-timer.C:
+			return false
+		case ce := <-ch:
+			captureChordKeyUp(ce.Input, c.currentToggleChord(), c.currentReleaseChord(), chordState)
+		}
+	}
+}
+
+func (c *Controller) inputPump(ctx context.Context, sess pumpSession, ch <-chan capture.Event, tap *capture.Tap, ms *multiscreen.Machine, suppress *atomic.Bool) {
 	stopOnError := func(format string, args ...any) {
 		c.log.Warnf(format, args...)
 		go func() { _ = c.StopControl() }()
@@ -1342,27 +1384,29 @@ func (c *Controller) inputPump(ctx context.Context, sess *sender.Session, ch <-c
 			return
 		case ce := <-ch:
 			ev := ce.Input
-			// Drain remaining events and stop capture when the release chord or
-			// the toggle chord arrives inside the captured stream (swallowed).
+			// Hotkey chords are swallowed and never forwarded to the remote.
+			// When the trigger is accepted, control is about to stop, so queue
+			// drain until the pump context is cancelled (bounded by the
+			// fallback timeout). When the trigger is rejected (debounce or
+			// release outside capture) only this event is swallowed and the
+			// outer loop keeps processing the stream.
 			switch captureChordEvent(ev, c.currentToggleChord(), c.currentReleaseChord(), &chordState) {
+			case captureChordSwallow:
+				continue
 			case captureChordRelease:
-				c.triggerReleaseShortcut(shortcutSourceCapture)
-				for {
-					select {
-					case <-ctx.Done():
+				if c.triggerReleaseShortcut(shortcutSourceCapture) {
+					if c.drainBeforeStop(ctx, ch, &chordState) {
 						return
-					case <-ch:
 					}
 				}
+				continue
 			case captureChordToggle:
-				c.triggerToggleShortcut(shortcutSourceCapture)
-				for {
-					select {
-					case <-ctx.Done():
+				if c.triggerToggleShortcut(shortcutSourceCapture) {
+					if c.drainBeforeStop(ctx, ch, &chordState) {
 						return
-					case <-ch:
 					}
 				}
+				continue
 			}
 			if ms.Enabled() {
 				if ms.State() == multiscreen.StateLocal {
@@ -1478,6 +1522,9 @@ type captureChordAction int
 
 const (
 	captureChordNone captureChordAction = iota
+	// captureChordSwallow is a chord event that must not be forwarded or
+	// trigger again (auto-repeat key-down, or the key-up of a held chord).
+	captureChordSwallow
 	captureChordToggle
 	captureChordRelease
 )
@@ -1489,29 +1536,45 @@ type captureChordState struct {
 	releaseHeld bool
 }
 
+// captureChordKeyUp releases the latch of a held chord when its key is
+// released. It reports whether the event belonged to a held chord.
+func captureChordKeyUp(ev protocol.InputEvent, toggle, release shortcuts.Chord, st *captureChordState) bool {
+	if ev.Kind != protocol.KindKeyUp {
+		return false
+	}
+	code := protocol.Key(ev.Code)
+	matched := false
+	if toggle.Code != 0 && code == toggle.Code && st.toggleHeld {
+		st.toggleHeld = false
+		matched = true
+	}
+	if release.Code != 0 && code == release.Code && st.releaseHeld {
+		st.releaseHeld = false
+		matched = true
+	}
+	return matched
+}
+
 // captureChordEvent classifies one captured event. Key-up events release the
-// matching latch; a held chord's key-down repeat is ignored.
+// matching latch; a held chord's key-down repeat is swallowed without
+// triggering again.
 func captureChordEvent(ev protocol.InputEvent, toggle, release shortcuts.Chord, st *captureChordState) captureChordAction {
 	if ev.Kind == protocol.KindKeyUp {
-		code := protocol.Key(ev.Code)
-		if toggle.Code != 0 && code == toggle.Code {
-			st.toggleHeld = false
-		}
-		if release.Code != 0 && code == release.Code {
-			st.releaseHeld = false
+		if captureChordKeyUp(ev, toggle, release, st) {
+			return captureChordSwallow
 		}
 		return captureChordNone
 	}
 	if release.Matches(ev) {
 		if st.releaseHeld {
-			return captureChordNone
+			return captureChordSwallow
 		}
 		st.releaseHeld = true
 		return captureChordRelease
 	}
 	if toggle.Matches(ev) {
 		if st.toggleHeld {
-			return captureChordNone
+			return captureChordSwallow
 		}
 		st.toggleHeld = true
 		return captureChordToggle
