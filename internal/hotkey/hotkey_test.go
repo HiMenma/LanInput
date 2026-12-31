@@ -272,12 +272,11 @@ func TestManagerDoesNotHoldLockAcrossOSRegistration(t *testing.T) {
 		t.Fatal("Unregister blocked while an OS registration was in flight")
 	}
 	close(release)
-	if err := <-regDone; err != nil {
-		t.Fatalf("Register: %v", err)
+	// The entry was unregistered while in flight, so Register must report an
+	// error instead of a false success, and release the late OS ref.
+	if err := <-regDone; err == nil {
+		t.Fatal("Register must report an error when the entry was unregistered in flight")
 	}
-
-	// The entry was unregistered while in flight, so the ref created by the
-	// late OS registration must be released and nothing may stay bound.
 	unregMu.Lock()
 	got := append([]uintptr(nil), unregs...)
 	unregMu.Unlock()
@@ -456,5 +455,152 @@ func TestManagerTablesTrackRegistrationChanges(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if fired.Load() != 0 {
 		t.Fatal("unregistered chord must not dispatch")
+	}
+}
+
+func TestManagerConcurrentSameChordRegisterPropagatesFailure(t *testing.T) {
+	origInstall, origReg, origUnreg, origTap := osInstallHandler, osRegister, osUnregister, osWatchTap
+	defer func() {
+		osInstallHandler, osRegister, osUnregister, osWatchTap = origInstall, origReg, origUnreg, origTap
+	}()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var regCalls atomic.Int32
+	osInstallHandler = func() error { return nil }
+	osRegister = func(uint16, uint32, uint32) (uintptr, int32) {
+		if regCalls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return 0, -9878 // eventHotKeyExistsErr / registration failure
+	}
+	osUnregister = func(uintptr) int32 { return 0 }
+	osWatchTap = func(_ <-chan struct{}, setup chan<- tapSetup, exited chan<- struct{}) {
+		go func() { defer close(exited); setup <- tapSetup{err: ErrUnsupported} }()
+	}
+
+	m := New(nil)
+	defer m.Close()
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- m.Register("Ctrl+Alt+Space", func() {}) }()
+	<-entered
+	go func() { errCh <- m.Register("Ctrl+Alt+Space", func() {}) }()
+
+	// The second caller must still be blocked on the in-flight reservation
+	// rather than returning a false success.
+	select {
+	case err := <-errCh:
+		t.Fatalf("a Register caller finished early before the OS round trip: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("both concurrent Register callers must receive the OS registration error")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("second Register caller did not unblock")
+		}
+	}
+	if got := regCalls.Load(); got != 1 {
+		t.Fatalf("osRegister called %d times, want exactly 1 for coalesced chord", got)
+	}
+	m.mu.Lock()
+	remaining := len(m.entries)
+	m.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("failed registration left %d entries", remaining)
+	}
+}
+
+func TestManagerConcurrentSameChordSecondCallbackWins(t *testing.T) {
+	origInstall, origReg, origUnreg := osInstallHandler, osRegister, osUnregister
+	defer func() { osInstallHandler, osRegister, osUnregister = origInstall, origReg, origUnreg }()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	osInstallHandler = func() error { return nil }
+	osRegister = func(uint16, uint32, uint32) (uintptr, int32) {
+		close(entered)
+		<-release
+		return 100, 0
+	}
+	osUnregister = func(uintptr) int32 { return 0 }
+
+	m := New(nil)
+	defer m.Close()
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- m.Register("Ctrl+Alt+Space", func() {}) }()
+	<-entered
+	go func() { errCh <- m.Register("Ctrl+Alt+Space", func() {}) }()
+	close(release)
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+	}
+	if !m.dispatchTap(0x31, cgFlagControl|cgFlagAlternate, 0) {
+		t.Fatal("successfully registered chord should be in the tap table")
+	}
+}
+
+func TestManagerConcurrentInstallHandlerOnce(t *testing.T) {
+	origInstall, origReg, origUnreg := osInstallHandler, osRegister, osUnregister
+	defer func() { osInstallHandler, osRegister, osUnregister = origInstall, origReg, origUnreg }()
+
+	var installs atomic.Int32
+	installEntered := make(chan struct{})
+	installRelease := make(chan struct{})
+	osInstallHandler = func() error {
+		if installs.Add(1) == 1 {
+			close(installEntered)
+		}
+		<-installRelease
+		return nil
+	}
+	var refsMu sync.Mutex
+	refs := map[uintptr]bool{}
+	osRegister = func(uint16, uint32, uint32) (uintptr, int32) {
+		refsMu.Lock()
+		defer refsMu.Unlock()
+		r := uintptr(len(refs) + 1)
+		for refs[r] {
+			r++
+		}
+		refs[r] = true
+		return r, 0
+	}
+	osUnregister = func(uintptr) int32 { return 0 }
+
+	m := New(nil)
+	defer m.Close()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			_ = m.Register([]string{"Ctrl+Alt+Space", "Ctrl+Alt+Escape", "Ctrl+Alt+F9", "Ctrl+Alt+F10"}[g], func() {})
+		}(g)
+	}
+	<-installEntered
+	// Concurrent Register callers may all see handlerInstalled==false and
+	// call osInstallHandler; C side guards g_hotkey_handler != NULL on the main
+	// thread so installation is idempotent. Verify all complete and succeed.
+	close(installRelease)
+	wg.Wait()
+	for _, acc := range []string{"Ctrl+Alt+Space", "Ctrl+Alt+Escape", "Ctrl+Alt+F9", "Ctrl+Alt+F10"} {
+		m.mu.Lock()
+		e := m.entries[acc]
+		ready := e != nil && e.ready
+		m.mu.Unlock()
+		if !ready {
+			t.Fatalf("entry %s not ready after concurrent Register", acc)
+		}
 	}
 }

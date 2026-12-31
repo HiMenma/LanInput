@@ -1170,3 +1170,63 @@ func TestControllerReceiverPauseRequiresConfirmation(t *testing.T) {
 		t.Fatalf("disconnect should reset pause flags: %+v", st.Connection)
 	}
 }
+
+func TestInputPumpDrainTimeoutResetsRemoteHeldModifiers(t *testing.T) {
+	c := newTestControllerForShortcuts(t)
+	clock := time.Unix(7000, 0)
+	c.now = func() time.Time { return clock }
+	c.drainTimeout = 30 * time.Millisecond
+	// Accepted trigger whose action never stops capture (simulating a failed
+	// ToggleControl/StopControl or an action that leaves capture running).
+	c.toggleAction = func() error { return nil }
+
+	sess := newFakePumpSession()
+	ch, cancel, done := startInputPump(t, c, sess)
+
+	// User holds Ctrl and Alt (both forwarded to Windows), then presses Space.
+	ch <- capture.Event{Input: protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyLeftCtrl), Mods: protocol.ModCtrl}}
+	ch <- capture.Event{Input: protocol.InputEvent{Kind: protocol.KindKeyDown, Code: uint16(protocol.KeyLeftAlt), Mods: protocol.ModCtrl | protocol.ModAlt}}
+	sess.waitEvent(t, protocol.KindKeyDown, protocol.KeyLeftAlt)
+
+	ch <- toggleDownEvent()
+	// Modifier key-ups and the Space key-up arrive inside the drain window and
+	// are discarded there, while the latch is released from the Space key-up.
+	ch <- capture.Event{Input: protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeyLeftCtrl), Mods: protocol.ModAlt}}
+	ch <- capture.Event{Input: protocol.InputEvent{Kind: protocol.KindKeyUp, Code: uint16(protocol.KeyLeftAlt)}}
+	ch <- toggleUpEvent()
+
+	// After the drain timeout expires, inputPump must reset remote held keys
+	// via SetActive(false) + SetActive(true) before forwarding new events.
+	sess.mu.Lock()
+	deadline := time.Now().Add(2 * time.Second)
+	found := false
+	for {
+		for i := 0; i+1 < len(sess.active); i++ {
+			if !sess.active[i] && sess.active[i+1] {
+				found = true
+			}
+		}
+		if found || time.Now().After(deadline) {
+			break
+		}
+		sess.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		sess.mu.Lock()
+	}
+	sess.mu.Unlock()
+	if !found {
+		t.Fatalf("drain timeout did not reset receiver held modifiers via SetActive(false)->SetActive(true); active=%v", sess.active)
+	}
+
+	// A subsequent press+release of plain keys forwards cleanly after reset.
+	clock = clock.Add(hotkeyDebounce + time.Millisecond)
+	ch <- plainKeyDown(protocol.KeyB)
+	sess.waitEvent(t, protocol.KindKeyDown, protocol.KeyB)
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("inputPump did not exit after cancel")
+	}
+}

@@ -55,6 +55,11 @@ type entry struct {
 	// published in the callback tables. Entries still waiting for the OS
 	// registration round trip stay unready and never match callbacks.
 	ready bool
+	// done is closed by the owner once the OS registration attempt finishes
+	// (success, failure or cancellation). Concurrent Register callers for
+	// the same chord wait on it and inspect err. Immutable after close.
+	done chan struct{}
+	err  error
 }
 
 // activeManager receives callbacks from the C event handlers. There is one
@@ -194,81 +199,101 @@ func (m *Manager) Register(acc string, fn func()) error {
 	if fn == nil {
 		return errors.New("hotkey: nil callback")
 	}
-	code, ok := chordKeyCode(ch)
-	if !ok {
+	if _, ok := chordKeyCode(ch); !ok {
 		return fmt.Errorf("hotkey: key %q cannot be used in a global shortcut", ch.Key)
 	}
 	canon := ch.String()
 
-	// Reserve the accelerator under the lock. A concurrent Register for the
-	// same accelerator updates the callback of the reservation and returns;
-	// the owner publishes the entry once the OS call completes.
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return errors.New("hotkey: manager closed")
-	}
-	if cur, ok := m.entries[canon]; ok {
-		cur.fn = fn
-		if cur.ready {
-			m.rebuildTablesLocked()
-		}
-		m.mu.Unlock()
-		return nil
-	}
-	needInstall := !m.handlerInstalled
-	id := m.nextID
-	m.nextID++
-	e := &entry{acc: canon, chord: ch, fn: fn, id: id}
-	m.entries[canon] = e
-	m.byID[id] = e
-	m.mu.Unlock()
-
-	fail := func(err error) error {
+	for {
+		// Reserve the accelerator under the lock. A concurrent Register for
+		// the same pending accelerator waits for the owner's OS round trip to
+		// finish instead of reporting success for an unregistered chord.
 		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return errors.New("hotkey: manager closed")
+		}
+		if cur, ok := m.entries[canon]; ok {
+			if cur.ready {
+				cur.fn = fn
+				m.rebuildTablesLocked()
+				m.mu.Unlock()
+				return nil
+			}
+			done := cur.done
+			m.mu.Unlock()
+			<-done
+			if cur.err != nil {
+				return cur.err
+			}
+			continue
+		}
+		needInstall := !m.handlerInstalled
+		id := m.nextID
+		m.nextID++
+		e := &entry{acc: canon, chord: ch, fn: fn, id: id, done: make(chan struct{})}
+		m.entries[canon] = e
+		m.byID[id] = e
+		m.mu.Unlock()
+
+		err := m.osRegisterEntry(e, needInstall)
+		m.mu.Lock()
+		if err == nil && !m.closed && m.entries[canon] == e {
+			e.ready = true
+			m.rebuildTablesLocked()
+			close(e.done)
+			m.mu.Unlock()
+			return nil
+		}
+		// Failed, manager closed, or unregistered while in flight: roll back
+		// our reservation and report an error so callers do not record a
+		// registration that is not active.
+		if err == nil {
+			if m.closed {
+				err = errors.New("hotkey: manager closed")
+			} else {
+				err = fmt.Errorf("hotkey: registration of %s was canceled", canon)
+			}
+		}
 		if m.entries[canon] == e {
 			delete(m.entries, canon)
 			delete(m.byID, id)
 			m.rebuildTablesLocked()
 		}
+		e.err = err
+		close(e.done)
 		m.mu.Unlock()
+		if e.ref != 0 {
+			osUnregister(e.ref)
+		}
 		return err
 	}
+}
 
+// osRegisterEntry performs the OS Carbon handler install and registration
+// outside m.mu. It stores ref on e when registration succeeded so the caller
+// can clean up after closing e.done bookkeeping.
+func (m *Manager) osRegisterEntry(e *entry, needInstall bool) error {
 	if needInstall {
 		if err := osInstallHandler(); err != nil {
-			return fail(fmt.Errorf("hotkey: install event handler: %w", err))
+			return fmt.Errorf("hotkey: install event handler: %w", err)
 		}
 		m.mu.Lock()
 		m.handlerInstalled = true
 		m.mu.Unlock()
 	}
-	ref, status := osRegister(code, chordCarbonMods(ch), id)
+	code, _ := chordKeyCode(e.chord)
+	ref, status := osRegister(code, chordCarbonMods(e.chord), e.id)
 	if status != 0 {
-		return fail(fmt.Errorf("hotkey: register %s failed (OSStatus %d)", canon, status))
+		return fmt.Errorf("hotkey: register %s failed (OSStatus %d)", e.acc, status)
 	}
-
 	m.mu.Lock()
-	if m.closed {
-		if m.entries[canon] == e {
-			delete(m.entries, canon)
-			delete(m.byID, id)
-			m.rebuildTablesLocked()
-		}
+	if m.closed || m.entries[e.acc] != e {
 		m.mu.Unlock()
 		osUnregister(ref)
-		return errors.New("hotkey: manager closed")
-	}
-	if m.entries[canon] != e {
-		// Unregistered (or closed) while the OS call was in flight; drop the
-		// OS registration this call just created.
-		m.mu.Unlock()
-		osUnregister(ref)
-		return nil
+		return fmt.Errorf("hotkey: registration of %s was canceled", e.acc)
 	}
 	e.ref = ref
-	e.ready = true
-	m.rebuildTablesLocked()
 	m.mu.Unlock()
 	return nil
 }

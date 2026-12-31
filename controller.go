@@ -1351,7 +1351,13 @@ const defaultShortcutDrainTimeout = 750 * time.Millisecond
 // after the fallback timeout when the stop did not happen (for example
 // ToggleControl returned an error), so the pump resumes normal forwarding
 // instead of silently swallowing input.
-func (c *Controller) drainBeforeStop(ctx context.Context, ch <-chan capture.Event, chordState *captureChordState) bool {
+//
+// During the drain key-up events are not forwarded, so keys and modifiers the
+// receiver was holding when the chord started (for example Ctrl+Alt pressed
+// before Space) would stay stuck if forwarding simply resumed. Before
+// resuming, reset the receiver's held-input state with SetActive(false) (which
+// makes the receiver release all held keys/buttons) and SetActive(true).
+func (c *Controller) drainBeforeStop(ctx context.Context, sess pumpSession, ch <-chan capture.Event, chordState *captureChordState) bool {
 	timeout := c.drainTimeout
 	if timeout <= 0 {
 		timeout = defaultShortcutDrainTimeout
@@ -1363,6 +1369,11 @@ func (c *Controller) drainBeforeStop(ctx context.Context, ch <-chan capture.Even
 		case <-ctx.Done():
 			return true
 		case <-timer.C:
+			if err := sess.SetActive(false); err != nil {
+				c.log.Warnf("reset receiver active state after hotkey drain timeout: %v", err)
+			} else if err := sess.SetActive(true); err != nil {
+				c.log.Warnf("re-activate receiver after hotkey drain timeout: %v", err)
+			}
 			return false
 		case ce := <-ch:
 			captureChordKeyUp(ce.Input, c.currentToggleChord(), c.currentReleaseChord(), chordState)
@@ -1395,14 +1406,14 @@ func (c *Controller) inputPump(ctx context.Context, sess pumpSession, ch <-chan 
 				continue
 			case captureChordRelease:
 				if c.triggerReleaseShortcut(shortcutSourceCapture) {
-					if c.drainBeforeStop(ctx, ch, &chordState) {
+					if c.drainBeforeStop(ctx, sess, ch, &chordState) {
 						return
 					}
 				}
 				continue
 			case captureChordToggle:
 				if c.triggerToggleShortcut(shortcutSourceCapture) {
-					if c.drainBeforeStop(ctx, ch, &chordState) {
+					if c.drainBeforeStop(ctx, sess, ch, &chordState) {
 						return
 					}
 				}
