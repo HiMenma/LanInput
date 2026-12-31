@@ -283,9 +283,14 @@ func launchWithTokenFromProcess(launcherPID, targetSession uint32, exePath strin
 		return 0, err
 	}
 	si := windows.StartupInfo{
-		Cb:      uint32(unsafe.Sizeof(windows.StartupInfo{})),
-		Desktop: deskPtr,
+		Cb:         uint32(unsafe.Sizeof(windows.StartupInfo{})),
+		Desktop:    deskPtr,
+		Flags:      windows.STARTF_USESHOWWINDOW,
+		ShowWindow: windows.SW_HIDE,
 	}
+	// CREATE_NO_WINDOW keeps a console subsystem child (for example a tray exe
+	// built without -H=windowsgui) from allocating a console window; the tray
+	// itself is a GUI subsystem binary.
 	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP)
 	var pi windows.ProcessInformation
 	err = windows.CreateProcessAsUser(primary, exePtr, cmdPtr, nil, nil, false, flags, env, dirPtr, &si, &pi)
@@ -329,12 +334,25 @@ func launchViaInteractiveTask(sessionID uint32, account, exePath string, args []
 			psExe = candidate
 		}
 	}
-	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmd := hiddenPowerShellCommand(psExe, script)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return 0, fmt.Errorf("run interactive scheduled task: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return waitForSessionProcess(sessionID, filepath.Base(absExe), 10*time.Second), nil
+}
+
+// hiddenPowerShellCommand builds a PowerShell invocation whose console window
+// is suppressed. The install process is a console-subsystem binary, so without
+// CREATE_NO_WINDOW and HideWindow the child powershell.exe would flash a black
+// console window while the scheduled-task fallback runs.
+func hiddenPowerShellCommand(psExe, script string) *exec.Cmd {
+	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+	return cmd
 }
 
 // waitForSessionProcess polls sessionID for a process named exeName until

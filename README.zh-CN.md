@@ -36,6 +36,7 @@
 | `cmd/lan-input-service/main_windows.go` | Windows 单二进制入口：`install`/`uninstall`/`start`/`stop`/`status`/`ctl`/`pair`/`interactive`/`agent` |
 | `cmd/lan-input-service/main_other.go` | 非 Windows 平台占位入口 |
 | `cmd/lan-input-tray/` | Windows 托盘伴侣入口（普通用户权限 GUI：连接状态、配对审批、暂停/恢复与允许配对开关） |
+| `scripts/build-windows.sh`、`scripts/build-windows.ps1` | 统一 Windows 构建脚本（macOS/Linux 交叉编译与 Windows 本机 PowerShell）：构建 service 与 tray 的 amd64/arm64 版本，托盘固定为 GUI 子系统 2 并校验 PE `Subsystem` |
 | `internal/companion/` | 托盘伴侣的状态控制器、本地伴随管道客户端与 Win32 托盘/窗口实现 |
 | `internal/protocol/` | 帧格式、控制消息 JSON、输入事件二进制编码、Key/Mods/Button 枚举 |
 | `internal/identity/` | Ed25519 身份、设备 ID、公钥指纹、自签 X.509 证书、TLS 1.3 配置 |
@@ -166,28 +167,24 @@ tccutil reset ListenEvent app.laninput.sender.dev
 
 ### 构建
 
-在 macOS 上交叉编译（无需 cgo）：
+用仓库内的构建脚本生成两个 Windows 可执行文件。脚本为各目标固定 PE 子系统：`lan-input-service.exe` 是控制台程序（子系统 3），`lan-input-tray.exe` 是 GUI 程序（子系统 2，`-ldflags "-s -w -H=windowsgui"`），因此双击托盘或开机自启都不会弹出黑色终端窗口。构建后脚本会读取每个产物的 PE `Subsystem` 字段校验，子系统不对就直接失败。
+
+在 macOS 或 Linux 上交叉编译（无需 cgo）：
 
 ```bash
-cd LanInput
-mkdir -p build/windows
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
-  -o build/windows/lan-input-tray-amd64.exe ./cmd/lan-input-tray
-# ARM64 Windows 可选：
-GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-arm64.exe ./cmd/lan-input-service
-GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
-  -o build/windows/lan-input-tray-arm64.exe ./cmd/lan-input-tray
+./scripts/build-windows.sh          # amd64 + arm64 -> build/windows/
+./scripts/build-windows.sh amd64    # 只构建单一架构
 ```
 
 在 Windows 本机使用 PowerShell（Go 1.27+）：
 
 ```powershell
-go build -trimpath -ldflags "-s -w" -o lan-input-service.exe .\cmd\lan-input-service
-go build -trimpath -ldflags "-s -w -H=windowsgui" -o lan-input-tray.exe .\cmd\lan-input-tray
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+# 只构建单一架构：
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -Arch amd64
 ```
+
+两个脚本都会把 `lan-input-service-<arch>.exe` 与 `lan-input-tray-<arch>.exe`（`amd64`、`arm64`）输出到 `build/windows/`（shell 脚本第二个参数或 PowerShell 的 `-OutDir` 可修改输出目录）。不要用裸 `go build` 构建托盘：不加 `-H=windowsgui` 时 PE 子系统为 3（控制台），托盘启动时会弹出黑色终端窗口。
 
 请把 `lan-input-service.exe` 与 `lan-input-tray.exe` 放在同一目录：`install` 会配置服务可执行文件旁边的托盘可执行文件。
 
@@ -375,8 +372,7 @@ Windows 交叉编译与静态检查（无需 cgo）：
 ```bash
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
+./scripts/build-windows.sh amd64
 ```
 
 测试覆盖：

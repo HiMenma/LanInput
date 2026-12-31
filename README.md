@@ -36,6 +36,7 @@ A cross-platform LAN input control tool. It captures keyboard, mouse, and trackp
 | `cmd/lan-input-service/main_windows.go` | Windows single-binary entry point: `install`/`uninstall`/`start`/`stop`/`status`/`ctl`/`pair`/`interactive`/`agent` |
 | `cmd/lan-input-service/main_other.go` | Placeholder entry point for non-Windows platforms |
 | `cmd/lan-input-tray/` | Windows tray companion entry point (normal-user GUI: connection status, pairing approval, pause/resume and allow-pairing switches) |
+| `scripts/build-windows.sh`, `scripts/build-windows.ps1` | Unified Windows build scripts (macOS/Linux cross-compile and native PowerShell): build service + tray for amd64/arm64 with the tray fixed to GUI subsystem 2 and verify PE `Subsystem` |
 | `internal/companion/` | Tray companion state controller, local companion pipe client, and Win32 tray/window implementation |
 | `internal/protocol/` | Frame format, control message JSON, binary input event encoding, Key/Mods/Button enums |
 | `internal/identity/` | Ed25519 identity, device ID, public key fingerprint, self-signed X.509 certificate, TLS 1.3 configuration |
@@ -166,28 +167,24 @@ tccutil reset ListenEvent app.laninput.sender.dev
 
 ### Build
 
-Cross-compile on macOS (no cgo required):
+Build both Windows executables with the repository build script. It fixes the PE subsystem of each target: `lan-input-service.exe` is a console app (subsystem 3) and `lan-input-tray.exe` is a GUI app (subsystem 2, `-ldflags "-s -w -H=windowsgui"`), so double-clicking or auto-starting the tray never opens a black console window. After building, the script reads the PE `Subsystem` field of every output and fails if either binary has the wrong subsystem.
+
+Cross-compile on macOS or Linux (no cgo required):
 
 ```bash
-cd LanInput
-mkdir -p build/windows
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
-  -o build/windows/lan-input-tray-amd64.exe ./cmd/lan-input-tray
-# Optional ARM64 Windows:
-GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-arm64.exe ./cmd/lan-input-service
-GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
-  -o build/windows/lan-input-tray-arm64.exe ./cmd/lan-input-tray
+./scripts/build-windows.sh          # amd64 + arm64 -> build/windows/
+./scripts/build-windows.sh amd64    # one architecture only
 ```
 
 Native build on Windows with PowerShell (Go 1.27+):
 
 ```powershell
-go build -trimpath -ldflags "-s -w" -o lan-input-service.exe .\cmd\lan-input-service
-go build -trimpath -ldflags "-s -w -H=windowsgui" -o lan-input-tray.exe .\cmd\lan-input-tray
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+# One architecture only:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -Arch amd64
 ```
+
+Both scripts write `lan-input-service-<arch>.exe` and `lan-input-tray-<arch>.exe` (`amd64`, `arm64`) into `build/windows/` (pass a second argument to the shell script or `-OutDir` to PowerShell to change it). Do not build the tray with a plain `go build`: without `-H=windowsgui` the PE subsystem is 3 (console) and Windows shows a black terminal window when the tray starts.
 
 Keep `lan-input-service.exe` and `lan-input-tray.exe` in the same directory: `install` configures the tray executable next to the service executable.
 
@@ -376,8 +373,7 @@ Windows cross-compilation and static checks (no cgo):
 ```bash
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
+./scripts/build-windows.sh amd64
 ```
 
 Test coverage:
