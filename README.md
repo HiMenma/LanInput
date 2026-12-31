@@ -173,16 +173,23 @@ cd LanInput
 mkdir -p build/windows
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+  -o build/windows/lan-input-tray-amd64.exe ./cmd/lan-input-tray
 # Optional ARM64 Windows:
 GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-arm64.exe ./cmd/lan-input-service
+GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+  -o build/windows/lan-input-tray-arm64.exe ./cmd/lan-input-tray
 ```
 
 Native build on Windows with PowerShell (Go 1.27+):
 
 ```powershell
 go build -trimpath -ldflags "-s -w" -o lan-input-service.exe .\cmd\lan-input-service
+go build -trimpath -ldflags "-s -w" -o lan-input-tray.exe .\cmd\lan-input-tray
 ```
+
+Keep `lan-input-service.exe` and `lan-input-tray.exe` in the same directory: `install` configures the tray executable next to the service executable.
 
 The binary is not code-signed; copying it from the network to Windows may trigger SmartScreen ("Windows protected your PC"). Choose **More info → Run anyway**.
 
@@ -213,19 +220,32 @@ Behavior:
 
 ### Option B: Windows Service Mode (SYSTEM, Available Before Login)
 
-First place `lan-input-service.exe` at a stable path (for example `C:\Program Files\LanInput\`), because installation registers the absolute path of the current exe. Run in an **elevated** PowerShell or Command Prompt:
+First place `lan-input-service.exe` and `lan-input-tray.exe` at a stable path (for example `C:\Program Files\LanInput\`), because installation registers the absolute path of the current exe. Run in an **elevated** PowerShell or Command Prompt:
 
 ```powershell
 cd "C:\Program Files\LanInput"
 
-# Install as an auto-starting LocalSystem service (service name LanInputService)
+# Single install entry: registers/updates the auto-start LocalSystem service,
+# applies the least-privilege service DACL and failure recovery actions, repairs
+# the tray executable ACL (BUILTIN\Users RX), writes the tray logon autostart
+# Run value and starts the service
 .\lan-input-service.exe install
-.\lan-input-service.exe start
 .\lan-input-service.exe status
 
 # Inspect receiver, session, and helper status
 .\lan-input-service.exe ctl status
 ```
+
+`install` performs the following steps and prints one line per step:
+
+- Registers `LanInputService` (automatic start, LocalSystem), or updates an existing registration to the current binary path, start type and account.
+- Sets the service DACL to the Windows default service DACL plus exactly one extra right: interactive users (`IU`) may `SERVICE_START` the service; they cannot stop, delete, reconfigure, pause it or change its ACL.
+- Configures SCM failure recovery actions (restart after 5s, 10s, 30s) so a crashed service recovers even before anyone logs on.
+- Applies a protected ACL to `lan-input-tray.exe`: `SYSTEM` and `Administrators` full control, `BUILTIN\Users` read+execute (RX). This repairs files copied over with `Move-Item` from Temp that lost the inherited Program Files ACL and otherwise fail with access denied for a normal user.
+- Writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LanInputTray = "<install dir>\lan-input-tray.exe"` so the tray starts at logon for the installing user. When the active console user differs from the elevated account, it also writes the same value to that user's loaded hive (`HKU\<SID>`).
+- Clears the clean-stop marker and starts the service when it is not already running.
+
+If `lan-input-tray.exe` is not next to `lan-input-service.exe`, pass `-tray <path>`; install copies it into the install directory before applying the ACL. Re-running `install` is safe: it repairs the DACL and autostart entries and updates the service registration without restarting a running service (stop and start it to load a new binary).
 
 The service starts the TLS listener, registers mDNS `_laninput._tcp.local.`, and checks the active console session every 2 seconds, launching the helper process by duplicating the `winlogon.exe` SYSTEM token from that session (preferring desktop `winsta0\Winlogon`, falling back to `winsta0\Default`).
 
@@ -268,11 +288,13 @@ An administrator can also run the equivalent commands from an elevated terminal:
 
 The tray icon tooltip and context menu show the receiver connection state (disconnected / connected / being controlled / input paused) and let you open the pairing approval window, toggle **Pause input / Resume input**, toggle **Allow new pairings**, and quit. Pausing (window button, tray menu, or admin `ctl pause`) releases all held keys immediately and pushes a `PauseState` (`0x0D`) frame to the Mac: the Mac stops capture and injection right away, shows a **Paused** readout with a disabled **Resume control** button, and — once input is resumed on Windows (**Resume input** in the tray or `ctl resume`) — switches that button to **Continue control**, which only restarts injection after the user clicks it (or presses the toggle hotkey). The pairing approval window lists pending requests with the 6-digit SAS code, source address, device fingerprint, and remaining validity; select a request and click **Approve** or **Reject**. The code still has to match the one shown on the Mac, and trust is granted only after both sides approve. While a trusted sender is actively controlling this PC, the companion also shows a topmost, click-through, non-activating **Being controlled remotely** banner at the top center of the primary screen (with the controller name and a pause hint) and raises a tray balloon when control starts; the banner disappears within one second after pausing input, releasing control, disconnecting, or losing the service. It installs no hooks and never changes the foreground window or input focus, so it does not interfere with the session helper's `SendInput` injection. The companion talks to the service over the local companion control pipe `\\.\pipe\laninput-companion`: its DACL matches the pairing pipe (read/write only for `SYSTEM` and the active console session user, remote clients rejected) and is recreated when the console user changes. `\\.\pipe\laninput-control` stays administrator-only; the `ctl` commands, input injection path, session agent pipe, and trust model are unchanged.
 
+**Logon autostart and service watchdog**: after `install`, the tray companion starts automatically at Windows logon through the per-user `Run` value `LanInputTray` (normal user token on the interactive desktop `winsta0\Default`; it is never SYSTEM and never runs in Session 0 or on the Winlogon secure desktop). While the companion pipe is unavailable, the tray checks the SCM service state once per second using only query rights. When the service is in the SCM `Stopped` state and was not stopped cleanly, the tray asks the SCM to start it (using only the `SERVICE_START` right granted by `install`) with exponential backoff (2s, 4s, 8s, 16s, 30s) and reconnects automatically once the service is up. This recovers a crashed or killed service within a few seconds. Pausing input (`Pause input` or `ctl pause`, i.e. `AcceptInput=false`) keeps the service `Running`, so it never triggers a start. An explicit stop (`lan-input-service.exe stop`, `sc stop` or system shutdown) makes the service write a clean-stop marker (`HKLM\SOFTWARE\LanInput\CleanStop`); while the marker is set the tray does not restart the service and shows a "stopped manually" note instead. The marker is cleared when the service starts again (including the next boot through automatic start). If the tray cannot start the service, the status window shows the SCM/access error instead of retrying blindly.
+
 **Stop, uninstall, and data directory**:
 
 ```powershell
-.\lan-input-service.exe stop
-.\lan-input-service.exe uninstall
+.\lan-input-service.exe stop       # stop and mark deliberately stopped (tray watchdog will not restart it)
+.\lan-input-service.exe uninstall  # stop/remove service, remove tray autostart, stop tray processes
 ```
 
 - Service data directory: `C:\ProgramData\LanInput\`
@@ -280,7 +302,7 @@ The tray icon tooltip and context menu show the receiver connection state (disco
   - `peers.json` (fingerprints of trusted senders)
   - `config.json` (optional configuration, see below)
   - `service.log`, `agent.log` (service and helper logs)
-- `uninstall` only removes the service registration; it does not delete `C:\ProgramData\LanInput`. For a full reset, stop the service and delete that directory manually.
+- `uninstall` removes the service registration, deletes the `LanInputTray` Run value from the current user and every loaded user hive, terminates running `lan-input-tray.exe` processes, and removes `HKLM\SOFTWARE\LanInput` (clean-stop marker). It does not delete `C:\ProgramData\LanInput`. For a full reset, stop the service and delete that directory manually.
 - Service and interactive mode use separate data directories. After switching modes you must pair again; do not copy the same `identity.json` for both modes at once.
 
 **Example `C:\ProgramData\LanInput\config.json`** (defaults are used when absent; read at service startup):
@@ -313,7 +335,7 @@ The tray icon tooltip and context menu show the receiver connection state (disco
 - **Transport encryption**: TLS 1.3 only, ALPN `laninput/1`, both sides present self-signed certificates. The sender pins and verifies the receiver's public key fingerprint in `VerifyConnection`; the receiver only accepts client fingerprints in its trust list.
 - **Mutually confirmed pairing**: the 6-digit code is derived from TLS exporter key material bound to both certificate fingerprints, both nonces, and the request ID — a man-in-the-middle handshaking separately gets different codes. Rejection by either side or a 120-second timeout does not write to the trust list.
 - **Unauthorized control prevention**: unpaired devices cannot establish a session; only one active session is allowed at a time; injection happens only after the sender sends `Control{active:true}`; on disconnect, pause, or abnormal exit, the injector releases all held keys and mouse buttons. `fp` in mDNS is display-only; authorization is based on the TLS certificate fingerprint.
-- **Minimal Windows exposure**: the service and control plane open no local TCP ports; control/helper IPC uses named pipes accessible only to `SYSTEM` and `Administrators`, and the helper checks a per-launch random token on its first frame.
+- **Minimal Windows exposure**: the service and control plane open no local TCP ports; control/helper IPC uses named pipes accessible only to `SYSTEM` and `Administrators`, and the helper checks a per-launch random token on its first frame. The pairing and companion pipes are limited to `SYSTEM` and the active console user (remote clients rejected). `install` grants interactive users only `SERVICE_START` on `LanInputService` so the tray watchdog can start a stopped service; stop, delete, configuration changes and the admin control pipe remain administrator-only.
 - **Usage recommendations**: use only on a trusted LAN; never expose TCP 42051 to the public internet; set `allowPairing` to `false` and restart the service after pairing; `stop` or `uninstall` the service when not needed; macOS data directory is mode 0700 and files are mode 0600.
 
 ## Firewall and Network

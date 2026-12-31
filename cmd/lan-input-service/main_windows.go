@@ -22,11 +22,19 @@ func usage() {
 	fmt.Fprint(os.Stderr, `LanInput Windows receiver
 
 Usage:
-  lan-input-service install                 Install as an auto-start LocalSystem service (Administrator)
-  lan-input-service uninstall               Stop and remove the service (Administrator)
-  lan-input-service start                   Start the service (Administrator)
-  lan-input-service stop                    Stop the service (Administrator)
-  lan-input-service status                  Show SCM service state (Administrator)
+  lan-input-service install [-tray <path>]   Single install entry (Administrator): register/update the
+                                            auto-start LocalSystem service, apply the least-privilege service
+                                            DACL (interactive users may start it only) and failure recovery,
+                                            repair lan-input-tray.exe ACL (BUILTIN\Users RX), copy -tray <path>
+                                            next to this exe when given, write the per-user Run key that starts
+                                            the tray at logon, and start the service
+  lan-input-service uninstall               Stop and remove the service, remove the tray logon autostart,
+                                            stop running tray processes and clear the service state marker
+                                            (Administrator; keeps %ProgramData%\LanInput)
+  lan-input-service start                   Start the service (Administrator; also clears the clean-stop marker)
+  lan-input-service stop                    Stop the service and mark it deliberately stopped so the tray
+                                            watchdog does not restart it (Administrator)
+  lan-input-service status                  Show SCM service state and the tray logon autostart entry
 
   lan-input-service ctl status              Show receiver, session and agent status
   lan-input-service ctl pairings            List pending pairing requests and verification codes
@@ -44,9 +52,14 @@ Usage:
    pipe ACL allows only that user and SYSTEM and rejects remote clients. They cannot pause
    or resume input injection or change pairing acceptance.)
 
-  lan-input-tray.exe                          Tray companion (normal user): status, pairing approval window,
-                                              pause/resume input and allow-pairing switch over the local
-                                              ACL-protected companion pipe \\.\pipe\laninput-companion
+  lan-input-tray.exe                          Tray companion (normal user): starts at logon via the
+                                              HKCU\Software\Microsoft\Windows\CurrentVersion\Run entry
+                                              LanInputTray, watches the SCM service state and starts the
+                                              service when it is stopped (not when manually stopped or
+                                              when input injection is merely paused). Shows status, pairing
+                                              approval window, pause/resume input and allow-pairing switch
+                                              over the local ACL-protected companion pipe
+                                              \\.\pipe\laninput-companion
 
   lan-input-service interactive [flags]     Foreground receiver for development and testing
       -host 0.0.0.0   -port 42051   -allow-pairing=true   -meta-as-ctrl=true
@@ -77,6 +90,12 @@ func main() {
 	var err error
 	switch cmd {
 	case "install":
+		fs := flag.NewFlagSet("install", flag.ContinueOnError)
+		tray := fs.String("tray", "", "path to lan-input-tray.exe to copy next to lan-input-service.exe")
+		if e := fs.Parse(args); e != nil {
+			err = e
+			break
+		}
 		exe, e := os.Executable()
 		if e != nil {
 			err = e
@@ -85,14 +104,18 @@ func main() {
 		if abs, e := filepath.Abs(exe); e == nil {
 			exe = abs
 		}
-		err = service.InstallService(exe)
+		var rep service.InstallReport
+		rep, err = service.InstallLanInput(service.InstallOptions{ServiceExe: exe, TraySource: *tray})
+		printReport(rep)
 		if err == nil {
-			fmt.Printf("Service %s installed.\nNext: run `lan-input-service start`, then run `lan-input-service ctl status` to verify.\n", service.ServiceName)
+			fmt.Println("LanInput installed.")
 		}
 	case "uninstall":
-		err = service.UninstallService()
+		var rep service.InstallReport
+		rep, err = service.UninstallLanInput()
+		printReport(rep)
 		if err == nil {
-			fmt.Printf("Service %s removed.\n", service.ServiceName)
+			fmt.Println("LanInput uninstalled.")
 		}
 	case "start":
 		err = service.StartService()
@@ -105,10 +128,12 @@ func main() {
 			fmt.Printf("Service %s stopped.\n", service.ServiceName)
 		}
 	case "status":
-		var st string
-		st, err = service.QueryService()
+		var lines []string
+		lines, err = service.LanInputStatus()
 		if err == nil {
-			fmt.Println(st)
+			for _, ln := range lines {
+				fmt.Println(ln)
+			}
 		}
 	case "ctl":
 		err = runCtl(args)
@@ -128,6 +153,15 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
+	}
+}
+
+func printReport(rep service.InstallReport) {
+	for _, ln := range rep.Lines {
+		fmt.Println(ln)
+	}
+	for _, w := range rep.Warnings {
+		fmt.Println("warning:", w)
 	}
 }
 

@@ -173,16 +173,23 @@ cd LanInput
 mkdir -p build/windows
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+  -o build/windows/lan-input-tray-amd64.exe ./cmd/lan-input-tray
 # ARM64 Windows 可选：
 GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-arm64.exe ./cmd/lan-input-service
+GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+  -o build/windows/lan-input-tray-arm64.exe ./cmd/lan-input-tray
 ```
 
 在 Windows 本机使用 PowerShell（Go 1.27+）：
 
 ```powershell
 go build -trimpath -ldflags "-s -w" -o lan-input-service.exe .\cmd\lan-input-service
+go build -trimpath -ldflags "-s -w" -o lan-input-tray.exe .\cmd\lan-input-tray
 ```
+
+请把 `lan-input-service.exe` 与 `lan-input-tray.exe` 放在同一目录：`install` 会配置服务可执行文件旁边的托盘可执行文件。
 
 二进制未做代码签名；从网络复制到 Windows 后可能触发 SmartScreen「已保护你的电脑」，选择「更多信息 → 仍要运行」即可。
 
@@ -213,19 +220,31 @@ go build -trimpath -ldflags "-s -w" -o lan-input-service.exe .\cmd\lan-input-ser
 
 ### 方式 B：Windows 服务模式（SYSTEM，登录前可用）
 
-先把 `lan-input-service.exe` 放到稳定路径（例如 `C:\Program Files\LanInput\`），因为安装时登记的是当前 exe 的绝对路径。在**以管理员身份运行**的 PowerShell 或命令提示符中执行：
+先把 `lan-input-service.exe` 和 `lan-input-tray.exe` 放到稳定路径（例如 `C:\Program Files\LanInput\`），因为安装时登记的是当前 exe 的绝对路径。在**以管理员身份运行**的 PowerShell 或命令提示符中执行：
 
 ```powershell
 cd "C:\Program Files\LanInput"
 
-# 安装为自动启动的 LocalSystem 服务（服务名 LanInputService）
+# 单一安装入口：注册/更新自动启动的 LocalSystem 服务，应用最小权限服务 DACL 与
+# 失败恢复动作，修复托盘可执行文件 ACL（BUILTIN\Users RX），写入托盘登录自启
+# Run 项，并启动服务
 .\lan-input-service.exe install
-.\lan-input-service.exe start
 .\lan-input-service.exe status
 
 # 查看接收端、会话与助手状态
 .\lan-input-service.exe ctl status
 ```
+
+`install` 会逐步执行以下操作并逐行打印结果：
+
+- 注册 `LanInputService`（自动启动、LocalSystem），或把已有登记更新为当前二进制路径、启动类型和运行账户。
+- 将服务 DACL 设为 Windows 默认服务 DACL 之外只多授予一项权限：交互用户（`IU`）可以 `SERVICE_START` 启动服务；不能停止、删除、修改配置、暂停服务或修改其 ACL。
+- 配置 SCM 失败恢复动作（5 秒、10 秒、30 秒后重启），即使无人登录，服务崩溃后也能恢复。
+- 给 `lan-input-tray.exe` 应用受保护 ACL：`SYSTEM` 与 `Administrators` 完全控制，`BUILTIN\Users` 只读+执行（RX）。这能修复从 Temp 用 `Move-Item` 覆盖后丢失 Program Files 继承 ACL、普通用户运行报拒绝访问的问题。
+- 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LanInputTray = "<安装目录>\lan-input-tray.exe"`，让安装者登录后自动启动托盘；若当前活动控制台用户与提权账户不同，还会把同一项写入该用户已加载的注册表配置单元（`HKU\<SID>`）。
+- 清除 clean-stop 标记，并在服务未运行时启动服务。
+
+如果 `lan-input-tray.exe` 不在 `lan-input-service.exe` 旁边，可传 `-tray <path>`；`install` 会先把它复制到安装目录再应用 ACL。重复执行 `install` 是安全的：会修复 DACL 与自启项并更新服务登记，但不会重启正在运行的服务（加载新二进制请执行 `stop` 再 `start`）。
 
 服务会启动 TLS 监听，注册 mDNS `_laninput._tcp.local.`，并每 2 秒检查活动控制台会话，通过复制该会话 `winlogon.exe` 的 SYSTEM 令牌启动助手进程（优先桌面 `winsta0\Winlogon`，失败回退 `winsta0\Default`）。
 
@@ -268,11 +287,13 @@ cd "C:\Program Files\LanInput"
 
 托盘图标提示与右键菜单显示接收端连接状态（未连接 / 已连接 / 正在被控制 / 已暂停输入），可打开配对审批窗口、切换「暂停输入 / 恢复输入」、开关「允许新配对」以及退出。暂停（窗口按钮、右键菜单或管理员 `ctl pause`）会立即释放所有已按住的键，并通过协议帧 `PauseState`（`0x0D`）同步到 Mac 端：Mac 立即停止捕获和发送输入，控制台状态变为「已暂停」并显示禁用的「恢复控制」按钮；Windows 端恢复输入（托盘「恢复输入」或 `ctl resume`）后，Mac 端按钮变为可点击的「继续控制」，只有用户点击确认（或按切换热键）后才会重新开始注入。配对审批窗口列出待配对请求、6 位 SAS 验证码、来源地址、设备指纹与剩余有效期，选中后点击「批准」或「拒绝」；6 位码仍需与 Mac 端显示的一致，批准后信任才生效。当受信任的发送端正在控制本机时，托盘伴侣还会在屏幕顶部居中显示置顶、点击穿透且不抢焦点的「正在被远程控制」悬浮横幅（显示控制端名称与暂停提示），并在控制开始时弹出一次托盘气泡；暂停输入、发送端释放控制、会话断开或服务失联后横幅在 1 秒内消失。该提示不安装钩子、不改变前台窗口或输入焦点，因此不干扰会话助手的 `SendInput` 注入。托盘伴侣通过本地伴随控制管道 `\\.\pipe\laninput-companion` 与服务通信：DACL 与配对管道相同，只授予 `SYSTEM` 与当前活动控制台会话用户的读写权限并拒绝远程客户端，控制台用户切换时重建。`\\.\pipe\laninput-control` 仍仅允许管理员，`ctl` 命令、输入注入链路、会话助手管道与信任模型均未改变。
 
+**登录自启与服务守护**：执行 `install` 后，托盘伴侣通过每用户 Run 项 `LanInputTray` 在 Windows 登录时自动启动（普通用户令牌、交互桌面 `winsta0\Default`，不会以 SYSTEM 身份运行，也不在 Session 0 或 Winlogon 安全桌面）。当伴随管道不可用时，托盘每秒只用查询权限检查一次 SCM 服务状态；若服务处于 SCM `Stopped` 状态且不是被正常停止的，托盘以指数退避（2s、4s、8s、16s、30s）请求 SCM 启动服务（仅使用 `install` 授予的 `SERVICE_START` 权限），服务恢复后自动重连。服务崩溃或被强杀后可在数秒内恢复。暂停输入（托盘「暂停输入」或 `ctl pause`，即 `AcceptInput=false`）时服务仍为 `Running`，不会触发启动。显式停止（`lan-input-service.exe stop`、`sc stop` 或系统关机）会让服务写入 clean-stop 标记（`HKLM\SOFTWARE\LanInput\CleanStop`）；标记存在时托盘不会重启服务，而是显示「服务已被手动停止」。服务再次启动时（包括下次开机自动启动）会清除该标记。若托盘无权或无法启动服务，状态窗口会显示 SCM/权限错误，而不是盲目重试。
+
 **停止、卸载与数据目录**：
 
 ```powershell
-.\lan-input-service.exe stop
-.\lan-input-service.exe uninstall
+.\lan-input-service.exe stop       # 停止并标记为手动停止（托盘守护不会重启它）
+.\lan-input-service.exe uninstall  # 停止/删除服务、清理托盘自启、结束托盘进程
 ```
 
 - 服务数据目录：`C:\ProgramData\LanInput\`
@@ -280,7 +301,7 @@ cd "C:\Program Files\LanInput"
   - `peers.json`（已信任的发送端指纹）
   - `config.json`（可选配置，见下）
   - `service.log`、`agent.log`（服务与助手日志）
-- `uninstall` 只删除服务登记，不删除 `C:\ProgramData\LanInput`；需要彻底重置时先停止服务再手动删除该目录。
+- `uninstall` 会删除服务登记，从当前用户及所有已加载用户配置单元中删除 `LanInputTray` Run 项，结束正在运行的 `lan-input-tray.exe` 进程，并删除 `HKLM\SOFTWARE\LanInput`（clean-stop 标记）；不会删除 `C:\ProgramData\LanInput`。需要彻底重置时先停止服务再手动删除该目录。
 - 服务与交互模式数据目录彼此独立。切换模式后需要重新配对；不要把同一份 `identity.json` 复制给两种模式同时使用。
 
 **`C:\ProgramData\LanInput\config.json` 示例**（不存在时使用默认值；各项在服务启动时读取）：
@@ -313,7 +334,7 @@ cd "C:\Program Files\LanInput"
 - **传输加密**：仅 TLS 1.3，ALPN `laninput/1`，双方都出示自签证书；发送端在 `VerifyConnection` 中固定校验接收端公钥指纹，接收端只接受信任列表中的客户端指纹。
 - **双方确认配对**：6 位验证码由 TLS exporter 密钥材料绑定双方证书指纹、双方 nonce 与请求 ID 派生，中间人分别握手会得到不同验证码；任一方拒绝或 120 秒超时都不写入信任列表。
 - **防未授权控制**：未配对设备不能建立会话；同一时刻只允许一个活动会话；只有发送端先发 `Control{active:true}` 才注入；断开、暂停、异常退出时注入器释放所有按下的键和鼠标按钮；mDNS 中的 `fp` 只作展示，授权以 TLS 证书指纹为准。
-- **Windows 最小暴露面**：服务与控制面不开放本地 TCP 端口，控制/助手 IPC 使用仅 `SYSTEM` 和 `Administrators` 可访问的命名管道，助手首帧还要校验每次启动随机生成的 token。
+- **Windows 最小暴露面**：服务与控制面不开放本地 TCP 端口，控制/助手 IPC 使用仅 `SYSTEM` 和 `Administrators` 可访问的命名管道，助手首帧还要校验每次启动随机生成的 token。配对管道与伴随管道只允许 `SYSTEM` 与当前活动控制台用户访问（拒绝远程客户端）。`install` 只授予交互用户 `LanInputService` 的 `SERVICE_START` 权限，供托盘守护拉起已停止的服务；停止、删除、修改配置与管理控制管道仍仅限管理员。
 - **使用建议**：仅在可信局域网使用，不要把 TCP 42051 暴露到公网；配对完成后把 `allowPairing` 设为 `false` 并重启服务；不需要服务时 `stop` 或 `uninstall`；macOS 端数据目录权限 0700、文件 0600。
 
 ## 防火墙与网络

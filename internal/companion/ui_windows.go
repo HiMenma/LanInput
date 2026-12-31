@@ -209,6 +209,7 @@ type app struct {
 
 	pendingIDs []string
 	busy       atomic.Bool
+	watchdog   serviceWatchdogState
 }
 
 var (
@@ -506,6 +507,7 @@ func (a *app) destroyMainResources() {
 
 func (a *app) pollLoop() {
 	a.ctrl.Refresh()
+	a.serviceTick()
 	if r, _, _ := procPostMessageW.Call(a.hwnd, wmSnapshot, 0, 0); r == 0 {
 		return
 	}
@@ -513,6 +515,7 @@ func (a *app) pollLoop() {
 	defer ticker.Stop()
 	for range ticker.C {
 		a.ctrl.Refresh()
+		a.serviceTick()
 		if r, _, _ := procPostMessageW.Call(a.hwnd, wmSnapshot, 0, 0); r == 0 {
 			return
 		}

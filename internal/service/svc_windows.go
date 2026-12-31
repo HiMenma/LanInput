@@ -67,6 +67,9 @@ type serviceHandler struct{}
 
 func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending}
+	// Starting the service clears the clean-stop marker so a later crash is
+	// restarted by the tray watchdog (or SCM recovery actions).
+	_ = ClearServiceCleanStop()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -83,6 +86,12 @@ func (h *serviceHandler) Execute(args []string, r <-chan svc.ChangeRequest, stat
 			case svc.Interrogate:
 				status <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
+				// Graceful stop (explicit stop command, sc stop or system
+				// shutdown): record it so the tray watchdog does not fight the
+				// user. A crash never reaches this branch.
+				if err := MarkServiceCleanStop(); err != nil && sup.log != nil {
+					sup.log.Warnf("mark clean stop: %v", err)
+				}
 				status <- svc.Status{State: svc.StopPending}
 				cancel()
 				select {
@@ -505,51 +514,20 @@ func launchAgent(sessionID uint32, token, logPath string, metaAsCtrl bool) (wind
 	return 0, 0, fmt.Errorf("Winlogon desktop: %v; Default desktop: %v", errWinlogon, errDefault)
 }
 
-// InstallService registers the service with the SCM (automatic start,
-// LocalSystem). exePath must be the absolute path of this binary.
+// InstallService registers or updates the service with the SCM (automatic
+// start, LocalSystem). exePath must be the absolute path of this binary.
+// InstallLanInput is the full single-entry install that also configures the
+// tray autostart, ACLs and recovery actions.
 func InstallService(exePath string) error {
-	m, err := mgr.Connect()
-	if err != nil {
-		return fmt.Errorf("connect to service manager (run as Administrator): %w", err)
-	}
-	defer m.Disconnect()
-	if s, err := m.OpenService(ServiceName); err == nil {
-		s.Close()
-		return fmt.Errorf("service %s is already installed", ServiceName)
-	}
-	s, err := m.CreateService(ServiceName, exePath, mgr.Config{
-		DisplayName:      "LanInput Input Service",
-		Description:      "Receives authenticated LAN keyboard/mouse input and injects it on the active Windows desktop, including before logon.",
-		StartType:        mgr.StartAutomatic,
-		ServiceStartName: "LocalSystem",
-	})
-	if err != nil {
-		return fmt.Errorf("create service: %w", err)
-	}
-	defer s.Close()
-	return nil
+	_, _, err := registerOrUpdateService(exePath)
+	return err
 }
 
-// UninstallService stops (when running) and removes the service.
+// UninstallService stops (when running) and removes the service. It is
+// idempotent when the service is not installed.
 func UninstallService() error {
-	m, err := mgr.Connect()
-	if err != nil {
-		return fmt.Errorf("connect to service manager (run as Administrator): %w", err)
-	}
-	defer m.Disconnect()
-	s, err := m.OpenService(ServiceName)
-	if err != nil {
-		return fmt.Errorf("open service %s: %w", ServiceName, err)
-	}
-	defer s.Close()
-	if st, err := s.Query(); err == nil && st.State != svc.Stopped {
-		_, _ = s.Control(svc.Stop)
-		waitForState(s, svc.Stopped, 15*time.Second)
-	}
-	if err := s.Delete(); err != nil {
-		return fmt.Errorf("delete service: %w", err)
-	}
-	return nil
+	_, err := removeService()
+	return err
 }
 
 // StartService asks the SCM to start the service and waits until it runs.
@@ -566,6 +544,9 @@ func StartService() error {
 	defer s.Close()
 	if st, err := s.Query(); err == nil && st.State == svc.Running {
 		return nil
+	}
+	if err := ClearServiceCleanStop(); err != nil {
+		return fmt.Errorf("clear clean-stop marker: %w", err)
 	}
 	if err := s.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
 		return fmt.Errorf("start service: %w", err)
@@ -593,7 +574,9 @@ func StopService() error {
 		return err
 	}
 	if st.State == svc.Stopped {
-		return nil
+		// Record the explicit stop so the tray watchdog leaves the service
+		// stopped instead of starting it again.
+		return MarkServiceCleanStop()
 	}
 	if _, err := s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
 		return fmt.Errorf("stop service: %w", err)
@@ -601,26 +584,22 @@ func StopService() error {
 	if !waitForState(s, svc.Stopped, 20*time.Second) {
 		return errors.New("service did not stop in time")
 	}
+	if err := MarkServiceCleanStop(); err != nil {
+		return fmt.Errorf("mark service clean stop: %w", err)
+	}
 	return nil
 }
 
 // QueryService returns a one-line description of the service state.
 func QueryService() (string, error) {
-	m, err := mgr.Connect()
-	if err != nil {
-		return "", fmt.Errorf("connect to service manager: %w", err)
-	}
-	defer m.Disconnect()
-	s, err := m.OpenService(ServiceName)
-	if err != nil {
-		return "", fmt.Errorf("open service %s: %w", ServiceName, err)
-	}
-	defer s.Close()
-	st, err := s.Query()
+	state, pid, err := QueryServiceState()
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s (pid %d)", stateName(st.State), st.ProcessId), nil
+	if state == ServiceStateNotInstalled {
+		return "", fmt.Errorf("service %s is not installed", ServiceName)
+	}
+	return fmt.Sprintf("%s (pid %d)", state.String(), pid), nil
 }
 
 func waitForState(s *mgr.Service, want svc.State, timeout time.Duration) bool {
