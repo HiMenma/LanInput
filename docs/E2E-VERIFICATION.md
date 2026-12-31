@@ -48,12 +48,8 @@ New-NetFirewallRule -DisplayName "LanInput mDNS UDP 5353" -Direction Inbound -Ac
 # 在 macOS 仓库根目录
 export PATH="/opt/homebrew/bin:$(go env GOPATH)/bin:$PATH"
 
-# Windows 交叉编译（无 cgo）
-mkdir -p build/windows
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
-  -o build/windows/lan-input-tray-amd64.exe ./cmd/lan-input-tray
+# Windows 交叉编译（无 cgo；脚本固化 service 控制台 / tray GUI 子系统并校验 PE Subsystem）
+./scripts/build-windows.sh amd64
 
 # 部署前先停服务（需要 win-ai 上的管理员权限）
 ssh win-ai "powershell -NoProfile -Command \"Stop-Service LanInputService\""
@@ -66,7 +62,8 @@ CGO_ENABLED=1 mygo build
 ```
 
 > 注意：`install` 记录的是当前 exe 的绝对路径；替换 `C:\Program Files\LanInput\lan-input-service.exe` 后不需要重装，
-> 但服务重启后才会加载新二进制。也可以直接用管理员终端在 win-ai 本地执行 `go build`。
+> 但服务重启后才会加载新二进制。也可以直接用管理员终端在 win-ai 本地执行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -Arch amd64`。
+> 构建脚本会校验 `lan-input-tray-amd64.exe` 的 PE Subsystem 为 2（GUI）、`lan-input-service-amd64.exe` 为 3（console），托盘构建缺少 `-H=windowsgui` 时直接失败。
 
 ### 1.3 日志与状态位置
 

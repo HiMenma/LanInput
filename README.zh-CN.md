@@ -36,6 +36,7 @@
 | `cmd/lan-input-service/main_windows.go` | Windows 单二进制入口：`install`/`uninstall`/`start`/`stop`/`status`/`ctl`/`pair`/`interactive`/`agent` |
 | `cmd/lan-input-service/main_other.go` | 非 Windows 平台占位入口 |
 | `cmd/lan-input-tray/` | Windows 托盘伴侣入口（普通用户权限 GUI：连接状态、配对审批、暂停/恢复与允许配对开关） |
+| `scripts/build-windows.sh`、`scripts/build-windows.ps1` | 统一 Windows 构建脚本（macOS/Linux 交叉编译与 Windows 本机 PowerShell）：构建 service 与 tray 的 amd64/arm64 版本，托盘固定为 GUI 子系统 2 并校验 PE `Subsystem` |
 | `internal/companion/` | 托盘伴侣的状态控制器、本地伴随管道客户端与 Win32 托盘/窗口实现 |
 | `internal/protocol/` | 帧格式、控制消息 JSON、输入事件二进制编码、Key/Mods/Button 枚举 |
 | `internal/identity/` | Ed25519 身份、设备 ID、公钥指纹、自签 X.509 证书、TLS 1.3 配置 |
@@ -155,7 +156,7 @@ tccutil reset ListenEvent app.laninput.sender.dev
 ### 使用说明
 
 - **关闭窗口**：隐藏到菜单栏托盘，不退出应用；从托盘菜单选择「退出 LanInput」彻底退出并释放捕获。
-- **全局热键**：默认 `Ctrl+Option+Space` 切换远程控制，`Ctrl+Option+Esc` 在控制中紧急释放（也可在捕获事件流中识别并释放）。可在控制台快捷键栏点击「自定义」修改切换键与可选的全局释放键（释放键留空则禁用）；配置持久化在 `<数据目录>/shortcuts.json`，保存后立即重新注册，冲突时自动回滚。托盘与界面共用同一状态。
+- **全局热键**：默认 `Ctrl+Option+Space` 切换远程控制，`Ctrl+Option+Esc` 在控制中紧急释放（也可在捕获事件流中识别并释放；按住不放的自动重复只触发一次）。任意前台 App 下以及窗口关闭隐藏到托盘后都能触发：发送端运行会话级 `CGEventTap` 监听（`internal/hotkey`），只匹配配置的组合键并仅吞掉匹配到的按下事件，同时保留 Carbon `RegisterEventHotKey` 作为第二条免权限路径。该监听需要辅助功能权限（无辅助功能时退化为仅监听模式，需要输入监控权限），使默认组合键即使与 macOS「选择上一个输入法」的 `Ctrl+Option+Space` 冲突也能生效；`sender.log` 会记录 `global hotkey watcher active (CGEventTap active|listen-only)`。当其他 App 开启 macOS 安全键盘输入（终端「安全键盘输入」、密码输入框、部分密码管理器）时，macOS 会拦截所有按键，热键与捕获都会暂停；`sender.log` 会在该状态开启和关闭时记录日志。可在控制台快捷键栏点击「自定义」修改切换键与可选的全局释放键（释放键留空则禁用）；配置持久化在 `<数据目录>/shortcuts.json`，保存后立即重新注册，冲突时自动回滚。托盘与界面共用同一状态。
 - **设备名册**：合并 mDNS 发现、手动地址和信任列表。已信任设备离线时仍保留；未配对设备显示「配对」；已连接设备显示「断开」；「移除」对已信任设备需要二次确认（3.2 秒内再点一次）并同时断开连接、删除信任。
 - **键位映射**：可打印字符通过 Unicode 文本注入（`KEYEVENTF_UNICODE`）；`Command` 与 `Control` 都映射为 Windows `Ctrl`（修饰键引用计数），`Option` 映射 `Alt`，`Shift` 映射 `Shift`；非 ANSI 布局、输入法组合、死键、旋转手势不保证；触控板捏合缩放会映射为 Ctrl+滚轮。
 - **断线重连**：会话中断后按 0.5s、1s、2s、4s、5s 封顶退避重连；重连成功不会自动恢复远程控制，需要再次点击开始，避免意外接管。
@@ -166,23 +167,26 @@ tccutil reset ListenEvent app.laninput.sender.dev
 
 ### 构建
 
-在 macOS 上交叉编译（无需 cgo）：
+用仓库内的构建脚本生成两个 Windows 可执行文件。脚本为各目标固定 PE 子系统：`lan-input-service.exe` 是控制台程序（子系统 3），`lan-input-tray.exe` 是 GUI 程序（子系统 2，`-ldflags "-s -w -H=windowsgui"`），因此双击托盘或开机自启都不会弹出黑色终端窗口。构建后脚本会读取每个产物的 PE `Subsystem` 字段校验，子系统不对就直接失败。
+
+在 macOS 或 Linux 上交叉编译（无需 cgo）：
 
 ```bash
-cd LanInput
-mkdir -p build/windows
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
-# ARM64 Windows 可选：
-GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-arm64.exe ./cmd/lan-input-service
+./scripts/build-windows.sh          # amd64 + arm64 -> build/windows/
+./scripts/build-windows.sh amd64    # 只构建单一架构
 ```
 
 在 Windows 本机使用 PowerShell（Go 1.27+）：
 
 ```powershell
-go build -trimpath -ldflags "-s -w" -o lan-input-service.exe .\cmd\lan-input-service
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+# 只构建单一架构：
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -Arch amd64
 ```
+
+两个脚本都会把 `lan-input-service-<arch>.exe` 与 `lan-input-tray-<arch>.exe`（`amd64`、`arm64`）输出到 `build/windows/`（shell 脚本第二个参数或 PowerShell 的 `-OutDir` 可修改输出目录）。不要用裸 `go build` 构建托盘：不加 `-H=windowsgui` 时 PE 子系统为 3（控制台），托盘启动时会弹出黑色终端窗口。
+
+请把 `lan-input-service.exe` 与 `lan-input-tray.exe` 放在同一目录：`install` 会配置服务可执行文件旁边的托盘可执行文件。
 
 二进制未做代码签名；从网络复制到 Windows 后可能触发 SmartScreen「已保护你的电脑」，选择「更多信息 → 仍要运行」即可。
 
@@ -213,19 +217,32 @@ go build -trimpath -ldflags "-s -w" -o lan-input-service.exe .\cmd\lan-input-ser
 
 ### 方式 B：Windows 服务模式（SYSTEM，登录前可用）
 
-先把 `lan-input-service.exe` 放到稳定路径（例如 `C:\Program Files\LanInput\`），因为安装时登记的是当前 exe 的绝对路径。在**以管理员身份运行**的 PowerShell 或命令提示符中执行：
+先把 `lan-input-service.exe` 和 `lan-input-tray.exe` 放到稳定路径（例如 `C:\Program Files\LanInput\`），因为安装时登记的是当前 exe 的绝对路径。在**以管理员身份运行**的 PowerShell 或命令提示符中执行：
 
 ```powershell
 cd "C:\Program Files\LanInput"
 
-# 安装为自动启动的 LocalSystem 服务（服务名 LanInputService）
+# 单一安装入口：注册/更新自动启动的 LocalSystem 服务，应用最小权限服务 DACL 与
+# 失败恢复动作，修复托盘可执行文件 ACL（BUILTIN\Users RX），写入托盘登录自启
+# Run 项，并启动服务
 .\lan-input-service.exe install
-.\lan-input-service.exe start
 .\lan-input-service.exe status
 
 # 查看接收端、会话与助手状态
 .\lan-input-service.exe ctl status
 ```
+
+`install` 会逐步执行以下操作并逐行打印结果：
+
+- 注册 `LanInputService`（自动启动、LocalSystem），或把已有登记更新为当前二进制路径、启动类型和运行账户。
+- 将服务 DACL 设为 Windows 默认服务 DACL 之外只多授予一项权限：交互用户（`IU`）可以 `SERVICE_START` 启动服务；不能停止、删除、修改配置、暂停服务或修改其 ACL。
+- 配置 SCM 失败恢复动作（5 秒、10 秒、30 秒后重启），即使无人登录，服务崩溃后也能恢复。
+- 给 `lan-input-tray.exe` 应用受保护 ACL：`SYSTEM` 与 `Administrators` 完全控制，`BUILTIN\Users` 只读+执行（RX）。这能修复从 Temp 用 `Move-Item` 覆盖后丢失 Program Files 继承 ACL、普通用户运行报拒绝访问的问题。
+- 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LanInputTray = "<安装目录>\lan-input-tray.exe"`，让安装者登录后自动启动托盘；若当前活动控制台用户与提权账户不同，还会把同一项写入该用户已加载的注册表配置单元（`HKU\<SID>`）。
+- 清除 clean-stop 标记，并在服务未运行时启动服务。
+- 在 `winsta0\Default` 交互桌面立即以登录用户的非提升令牌在当前控制台会话启动 `lan-input-tray.exe`，装完当下托盘图标即出现，无需注销重登或手动运行。令牌取自该控制台用户的非提升进程（优先 `explorer.exe`，跳过 elevated 进程）的 primary token；优先使用 `CreateProcessAsUser`（LocalSystem 可用），当管理员从另一会话提权安装而无法直接调用 `CreateProcessAsUser` 时（管理员令牌缺少 `SeAssignPrimaryTokenPrivilege`，且 `CreateProcessWithTokenW` 总是在调用者所在会话创建进程），回退为一次性「Interactive + RunLevel Limited」计划任务启动后删除。若该会话已有托盘在运行则输出 `tray companion already running (pid ...)` 并跳过；无人登录（登录界面）时不报错并跳过，由 Run 项在下次登录启动。
+
+如果 `lan-input-tray.exe` 不在 `lan-input-service.exe` 旁边，可传 `-tray <path>`；`install` 会先把它复制到安装目录再应用 ACL（覆盖正在运行的托盘前请先退出托盘）。重复执行 `install` 是安全的：会修复 DACL 与自启项并更新服务登记，但不会重启正在运行的服务（加载新二进制请执行 `stop` 再 `start`）。
 
 服务会启动 TLS 监听，注册 mDNS `_laninput._tcp.local.`，并每 2 秒检查活动控制台会话，通过复制该会话 `winlogon.exe` 的 SYSTEM 令牌启动助手进程（优先桌面 `winsta0\Winlogon`，失败回退 `winsta0\Default`）。
 
@@ -268,11 +285,13 @@ cd "C:\Program Files\LanInput"
 
 托盘图标提示与右键菜单显示接收端连接状态（未连接 / 已连接 / 正在被控制 / 已暂停输入），可打开配对审批窗口、切换「暂停输入 / 恢复输入」、开关「允许新配对」以及退出。暂停（窗口按钮、右键菜单或管理员 `ctl pause`）会立即释放所有已按住的键，并通过协议帧 `PauseState`（`0x0D`）同步到 Mac 端：Mac 立即停止捕获和发送输入，控制台状态变为「已暂停」并显示禁用的「恢复控制」按钮；Windows 端恢复输入（托盘「恢复输入」或 `ctl resume`）后，Mac 端按钮变为可点击的「继续控制」，只有用户点击确认（或按切换热键）后才会重新开始注入。配对审批窗口列出待配对请求、6 位 SAS 验证码、来源地址、设备指纹与剩余有效期，选中后点击「批准」或「拒绝」；6 位码仍需与 Mac 端显示的一致，批准后信任才生效。当受信任的发送端正在控制本机时，托盘伴侣还会在屏幕顶部居中显示置顶、点击穿透且不抢焦点的「正在被远程控制」悬浮横幅（显示控制端名称与暂停提示），并在控制开始时弹出一次托盘气泡；暂停输入、发送端释放控制、会话断开或服务失联后横幅在 1 秒内消失。该提示不安装钩子、不改变前台窗口或输入焦点，因此不干扰会话助手的 `SendInput` 注入。托盘伴侣通过本地伴随控制管道 `\\.\pipe\laninput-companion` 与服务通信：DACL 与配对管道相同，只授予 `SYSTEM` 与当前活动控制台会话用户的读写权限并拒绝远程客户端，控制台用户切换时重建。`\\.\pipe\laninput-control` 仍仅允许管理员，`ctl` 命令、输入注入链路、会话助手管道与信任模型均未改变。
 
+**登录自启与服务守护**：执行 `install` 后，托盘伴侣通过每用户 Run 项 `LanInputTray` 在 Windows 登录时自动启动（普通用户令牌、交互桌面 `winsta0\Default`，不会以 SYSTEM 身份运行，也不在 Session 0 或 Winlogon 安全桌面）。当伴随管道不可用时，托盘每秒只用查询权限检查一次 SCM 服务状态；若服务处于 SCM `Stopped` 状态且不是被正常停止的，托盘以指数退避（2s、4s、8s、16s、30s）请求 SCM 启动服务（仅使用 `install` 授予的 `SERVICE_START` 权限），服务恢复后自动重连。服务崩溃或被强杀后可在数秒内恢复。暂停输入（托盘「暂停输入」或 `ctl pause`，即 `AcceptInput=false`）时服务仍为 `Running`，不会触发启动。显式停止（`lan-input-service.exe stop`、`sc stop` 或系统关机）会让服务写入 clean-stop 标记（`HKLM\SOFTWARE\LanInput\CleanStop`）；标记存在时托盘不会重启服务，而是显示「服务已被手动停止」。服务再次启动时（包括下次开机自动启动）会清除该标记。若托盘无权或无法启动服务，状态窗口会显示 SCM/权限错误，而不是盲目重试。
+
 **停止、卸载与数据目录**：
 
 ```powershell
-.\lan-input-service.exe stop
-.\lan-input-service.exe uninstall
+.\lan-input-service.exe stop       # 停止并标记为手动停止（托盘守护不会重启它）
+.\lan-input-service.exe uninstall  # 停止/删除服务、清理托盘自启、结束托盘进程
 ```
 
 - 服务数据目录：`C:\ProgramData\LanInput\`
@@ -280,7 +299,7 @@ cd "C:\Program Files\LanInput"
   - `peers.json`（已信任的发送端指纹）
   - `config.json`（可选配置，见下）
   - `service.log`、`agent.log`（服务与助手日志）
-- `uninstall` 只删除服务登记，不删除 `C:\ProgramData\LanInput`；需要彻底重置时先停止服务再手动删除该目录。
+- `uninstall` 会删除服务登记，从当前用户及所有已加载用户配置单元中删除 `LanInputTray` Run 项，结束正在运行的 `lan-input-tray.exe` 进程，并删除 `HKLM\SOFTWARE\LanInput`（clean-stop 标记）；不会删除 `C:\ProgramData\LanInput`。需要彻底重置时先停止服务再手动删除该目录。
 - 服务与交互模式数据目录彼此独立。切换模式后需要重新配对；不要把同一份 `identity.json` 复制给两种模式同时使用。
 
 **`C:\ProgramData\LanInput\config.json` 示例**（不存在时使用默认值；各项在服务启动时读取）：
@@ -313,7 +332,7 @@ cd "C:\Program Files\LanInput"
 - **传输加密**：仅 TLS 1.3，ALPN `laninput/1`，双方都出示自签证书；发送端在 `VerifyConnection` 中固定校验接收端公钥指纹，接收端只接受信任列表中的客户端指纹。
 - **双方确认配对**：6 位验证码由 TLS exporter 密钥材料绑定双方证书指纹、双方 nonce 与请求 ID 派生，中间人分别握手会得到不同验证码；任一方拒绝或 120 秒超时都不写入信任列表。
 - **防未授权控制**：未配对设备不能建立会话；同一时刻只允许一个活动会话；只有发送端先发 `Control{active:true}` 才注入；断开、暂停、异常退出时注入器释放所有按下的键和鼠标按钮；mDNS 中的 `fp` 只作展示，授权以 TLS 证书指纹为准。
-- **Windows 最小暴露面**：服务与控制面不开放本地 TCP 端口，控制/助手 IPC 使用仅 `SYSTEM` 和 `Administrators` 可访问的命名管道，助手首帧还要校验每次启动随机生成的 token。
+- **Windows 最小暴露面**：服务与控制面不开放本地 TCP 端口，控制/助手 IPC 使用仅 `SYSTEM` 和 `Administrators` 可访问的命名管道，助手首帧还要校验每次启动随机生成的 token。配对管道与伴随管道只允许 `SYSTEM` 与当前活动控制台用户访问（拒绝远程客户端）。`install` 只授予交互用户 `LanInputService` 的 `SERVICE_START` 权限，供托盘守护拉起已停止的服务；停止、删除、修改配置与管理控制管道仍仅限管理员。
 - **使用建议**：仅在可信局域网使用，不要把 TCP 42051 暴露到公网；配对完成后把 `allowPairing` 设为 `false` 并重启服务；不需要服务时 `stop` 或 `uninstall`；macOS 端数据目录权限 0700、文件 0600。
 
 ## 防火墙与网络
@@ -353,8 +372,7 @@ Windows 交叉编译与静态检查（无需 cgo）：
 ```bash
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go vet ./...
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
-  -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
+./scripts/build-windows.sh amd64
 ```
 
 测试覆盖：
@@ -386,6 +404,8 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
 | 服务启动失败或 `status` 显示 Stopped | 未以管理员安装、exe 被移动/删除、配置非法、端口被占用、被杀毒软件拦截 | 查看「事件查看器 → Windows 日志 → 系统」和 `service.log`；确认安装时登记的 exe 路径仍存在；检查 `config.json` 端口范围；重新 `install` 前先 `uninstall` |
 | `ctl` 提示拒绝访问或找不到管道 | 不是管理员终端，或服务未启动 | 用「以管理员身份运行」的终端执行；先 `lan-input-service.exe status` 确认服务为 Running |
 | 键卡住或无法停止远程控制 | 连接中断时依赖注入器释放；或需要立即停止捕获 | 在 macOS 按 `Ctrl+Option+Esc`，或点击停止、断开连接；在 Windows 服务模式执行 `ctl pause`；重新开始时发送端会重新同步修饰键状态 |
+| 切到其他 App 后全局热键失效（只在 LanInput 窗口聚焦时有效） | 全局 `CGEventTap` 监听未运行（缺少辅助功能/输入监控权限，或旧版本），仅剩 Carbon 注册时被系统快捷键（如 `Ctrl+Option+Space` 的「选择下一个输入法」）拦截 | 授予辅助功能和输入监控权限，确认 `sender.log` 出现 `global hotkey watcher active (CGEventTap active)`；若只能以 listen-only 运行，请在「自定义」里改用不与系统冲突的组合键 |
+| 切到终端或密码框后热键和捕获都无响应 | 前台 App 开启了 macOS 安全键盘输入（安全键盘输入、密码弹窗、部分密码管理器），系统会拦截所有事件监听与热键 | 关闭该终端的安全键盘输入或切换到普通 App；`sender.log` 会记录安全键盘输入开启与关闭 |
 | 控制中光标被锁定/隐藏，无法操作本机 | 预期行为，远程控制激活时锁定光标 | 按 `Ctrl+Option+Space` 或 `Ctrl+Option+Esc` 释放；退出应用也会恢复光标 |
 | 配对后仍无法发现设备（换网络/IP 变化） | mDNS 不跨网段；手动地址失效 | 使用手动地址并更新；或重置后重新配对 |
 | 服务或交互模式日志位置 | 需要定位根因 | macOS：数据目录下 `sender.log`（默认 `~/Library/Application Support/LanInput`）；Windows 交互：`%LOCALAPPDATA%\LanInput\interactive\interactive.log`；Windows 服务：`C:\ProgramData\LanInput\service.log`、`agent.log` |

@@ -13,6 +13,7 @@ import (
 
 	"laninput/internal/identity"
 	"laninput/internal/receiver"
+	"laninput/internal/service"
 )
 
 // Client is the subset of the local companion pipe the tray companion uses.
@@ -31,6 +32,13 @@ type Snapshot struct {
 	HasStatus bool
 	Err       string
 	Updated   time.Time
+	// ServiceState is the SCM-level state observed by the tray service
+	// watchdog while the companion pipe is unavailable.
+	ServiceState service.ServiceState
+	// ServiceNote is a one-line watchdog explanation shown when the
+	// companion pipe is unavailable (for example a manual stop or a missing
+	// installation).
+	ServiceNote string
 }
 
 // Controller polls the service and performs companion actions. It is safe for
@@ -52,11 +60,21 @@ func NewController(client Client) *Controller {
 func (c *Controller) Refresh() {
 	st, err := c.client.Status()
 	c.mu.Lock()
+	state, note := c.snap.ServiceState, c.snap.ServiceNote
 	if err != nil {
-		c.snap = Snapshot{Err: err.Error(), Updated: time.Now()}
+		c.snap = Snapshot{Err: err.Error(), Updated: time.Now(), ServiceState: state, ServiceNote: note}
 	} else {
-		c.snap = Snapshot{Status: st, HasStatus: true, Updated: time.Now()}
+		c.snap = Snapshot{Status: st, HasStatus: true, Updated: time.Now(), ServiceState: state, ServiceNote: note}
 	}
+	c.mu.Unlock()
+}
+
+// SetServiceInfo records the SCM-level service state observed by the tray
+// watchdog; the note is shown while the companion pipe is unavailable.
+func (c *Controller) SetServiceInfo(state service.ServiceState, note string) {
+	c.mu.Lock()
+	c.snap.ServiceState = state
+	c.snap.ServiceNote = note
 	c.mu.Unlock()
 }
 
@@ -158,6 +176,9 @@ func pendingLabel(p receiver.PairingRequest) string {
 // ConnectionSummary returns a one-line connection state for the tray menu.
 func ConnectionSummary(snap Snapshot) string {
 	if !snap.HasStatus {
+		if snap.ServiceNote != "" {
+			return snap.ServiceNote
+		}
 		if snap.Err != "" {
 			return "无法连接 LanInput 服务"
 		}
@@ -181,6 +202,32 @@ func ConnectionSummary(snap Snapshot) string {
 		return "正在被 " + name + " 控制"
 	}
 	return "已连接 " + name
+}
+
+// ServiceNoteFor returns the tray watchdog explanation shown while the
+// companion pipe is unavailable. An empty result falls back to the generic
+// connection error text.
+func ServiceNoteFor(state service.ServiceState, cleanStop bool, startErr string) string {
+	switch state {
+	case service.ServiceStateNotInstalled:
+		return "LanInput 服务未安装（请以管理员运行 lan-input-service.exe install）"
+	case service.ServiceStateStopped:
+		if cleanStop {
+			return "服务已被手动停止（运行 lan-input-service start 恢复）"
+		}
+		if startErr != "" {
+			return "无法启动 LanInput 服务：" + startErr
+		}
+		return "服务未运行，正在尝试启动…"
+	case service.ServiceStateStartPending:
+		return "服务正在启动…"
+	case service.ServiceStateStopPending:
+		return "服务正在停止…"
+	case service.ServiceStatePausePending, service.ServiceStatePaused:
+		return "服务已暂停（SCM 状态）"
+	default:
+		return ""
+	}
 }
 
 // ControlIndicator describes the visible "being remotely controlled" hint.
@@ -228,6 +275,9 @@ func TooltipText(snap Snapshot) string {
 func StatusLines(snap Snapshot) string {
 	if !snap.HasStatus {
 		lines := []string{"服务状态：未连接"}
+		if snap.ServiceNote != "" {
+			lines = append(lines, "服务守护："+snap.ServiceNote)
+		}
 		if snap.Err != "" {
 			lines = append(lines, "错误："+snap.Err)
 		}
