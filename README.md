@@ -173,12 +173,12 @@ cd LanInput
 mkdir -p build/windows
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
   -o build/windows/lan-input-tray-amd64.exe ./cmd/lan-input-tray
 # Optional ARM64 Windows:
 GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-arm64.exe ./cmd/lan-input-service
-GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
   -o build/windows/lan-input-tray-arm64.exe ./cmd/lan-input-tray
 ```
 
@@ -186,7 +186,7 @@ Native build on Windows with PowerShell (Go 1.27+):
 
 ```powershell
 go build -trimpath -ldflags "-s -w" -o lan-input-service.exe .\cmd\lan-input-service
-go build -trimpath -ldflags "-s -w" -o lan-input-tray.exe .\cmd\lan-input-tray
+go build -trimpath -ldflags "-s -w -H=windowsgui" -o lan-input-tray.exe .\cmd\lan-input-tray
 ```
 
 Keep `lan-input-service.exe` and `lan-input-tray.exe` in the same directory: `install` configures the tray executable next to the service executable.
@@ -244,8 +244,9 @@ cd "C:\Program Files\LanInput"
 - Applies a protected ACL to `lan-input-tray.exe`: `SYSTEM` and `Administrators` full control, `BUILTIN\Users` read+execute (RX). This repairs files copied over with `Move-Item` from Temp that lost the inherited Program Files ACL and otherwise fail with access denied for a normal user.
 - Writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LanInputTray = "<install dir>\lan-input-tray.exe"` so the tray starts at logon for the installing user. When the active console user differs from the elevated account, it also writes the same value to that user's loaded hive (`HKU\<SID>`).
 - Clears the clean-stop marker and starts the service when it is not already running.
+- Starts `lan-input-tray.exe` immediately in the active console session on `winsta0\Default` with the logged-in user's non-elevated token, so the tray icon appears without logging off or running the tray manually. It duplicates the primary token from a non-elevated process of the console user (preferring `explorer.exe`; elevated processes are skipped), tries `CreateProcessAsUser` first (works for LocalSystem), and falls back to a one-shot interactive **RunLevel Limited** scheduled task when an elevated Administrator in another session cannot call `CreateProcessAsUser` (elevated Administrators lack `SeAssignPrimaryTokenPrivilege`, and `CreateProcessWithTokenW` always creates in the caller's session). If a tray companion is already running in that session, it prints `tray companion already running (pid ...)` and skips. When nobody is logged on (logon screen), it skips without error and the Run value starts the tray at next logon.
 
-If `lan-input-tray.exe` is not next to `lan-input-service.exe`, pass `-tray <path>`; install copies it into the install directory before applying the ACL. Re-running `install` is safe: it repairs the DACL and autostart entries and updates the service registration without restarting a running service (stop and start it to load a new binary).
+If `lan-input-tray.exe` is not next to `lan-input-service.exe`, pass `-tray <path>`; install copies it into the install directory before applying the ACL (exit a running tray companion before overwriting it with `-tray`). Re-running `install` is safe: it repairs the DACL and autostart entries and updates the service registration without restarting a running service (stop and start it to load a new binary).
 
 The service starts the TLS listener, registers mDNS `_laninput._tcp.local.`, and checks the active console session every 2 seconds, launching the helper process by duplicating the `winlogon.exe` SYSTEM token from that session (preferring desktop `winsta0\Winlogon`, falling back to `winsta0\Default`).
 

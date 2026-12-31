@@ -13,8 +13,8 @@ import (
 )
 
 var (
-	advapi32          = windows.NewLazySystemDLL("advapi32.dll")
-	procSetFileSecurityW        = advapi32.NewProc("SetFileSecurityW")
+	advapi32                     = windows.NewLazySystemDLL("advapi32.dll")
+	procSetFileSecurityW         = advapi32.NewProc("SetFileSecurityW")
 	procSetServiceObjectSecurity = advapi32.NewProc("SetServiceObjectSecurity")
 
 	procWTSQuerySessionInformationW = windows.NewLazySystemDLL("wtsapi32.dll").NewProc("WTSQuerySessionInformationW")
@@ -155,17 +155,36 @@ func activeConsoleUserSID() (string, error) {
 	if session == 0 || session == sessionNone {
 		return "", nil
 	}
-	user, err := wtsSessionString(session, wtsUserName)
+	return sessionUserNameSID(session)
+}
+
+// sessionUserAccount returns "DOMAIN\user" (or "user" when no domain is
+// reported) for the user logged on to sessionID, or "" when nobody is logged
+// on (for example the logon screen).
+func sessionUserAccount(sessionID uint32) (string, error) {
+	user, err := wtsSessionString(sessionID, wtsUserName)
 	if err != nil {
-		return "", fmt.Errorf("query console session user: %w", err)
+		return "", fmt.Errorf("query session %d user: %w", sessionID, err)
 	}
 	if user == "" {
 		return "", nil
 	}
-	domain, _ := wtsSessionString(session, wtsDomainName)
-	account := user
-	if domain != "" {
-		account = domain + `\` + user
+	domain, _ := wtsSessionString(sessionID, wtsDomainName)
+	if domain == "" {
+		return user, nil
+	}
+	return domain + `\` + user, nil
+}
+
+// sessionUserNameSID returns the SID of the user logged on to sessionID, or
+// "" when nobody is logged on (for example the logon screen).
+func sessionUserNameSID(sessionID uint32) (string, error) {
+	account, err := sessionUserAccount(sessionID)
+	if err != nil {
+		return "", err
+	}
+	if account == "" {
+		return "", nil
 	}
 	sid, _, _, err := windows.LookupSID("", account)
 	if err != nil {

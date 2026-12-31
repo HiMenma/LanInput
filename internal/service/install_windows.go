@@ -134,7 +134,26 @@ func InstallLanInput(opts InstallOptions) (InstallReport, error) {
 		}
 		add("service started%s", pidText)
 	}
-	add("tray companion starts automatically at next logon; run %s now to use it immediately", trayExe)
+
+	// Launch the tray companion immediately in the active console session
+	// with the logged-in user's non-elevated token, so the tray appears right
+	// after install without a manual start or a new logon. When nobody is
+	// logged on the Run key written above starts it at next logon.
+	launchRes, launchErr := LaunchTrayInConsoleSession(trayExe)
+	switch {
+	case launchErr != nil:
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("launch tray companion in the active console session: %v (it will start at next logon)", launchErr))
+	case launchRes.Started:
+		if launchRes.PID != 0 {
+			add("tray companion started in the active console session (pid %d)", launchRes.PID)
+		} else {
+			add("tray companion started in the active console session")
+		}
+	case launchRes.AlreadyRunning:
+		add("%s", launchRes.Note)
+	default:
+		add("%s", launchRes.Note)
+	}
 	return rep, nil
 }
 
@@ -315,7 +334,9 @@ func removeService() (bool, error) {
 	defer s.Close()
 	if st, err := s.Query(); err == nil && st.State != svc.Stopped {
 		_, _ = s.Control(svc.Stop)
-		waitForState(s, svc.Stopped, 15*time.Second)
+		if !waitForState(s, svc.Stopped, 15*time.Second) {
+			return false, fmt.Errorf("service %s did not stop within 15s; refusing to delete it while it is still running", ServiceName)
+		}
 	}
 	if err := s.Delete(); err != nil {
 		if errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {

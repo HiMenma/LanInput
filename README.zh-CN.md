@@ -173,12 +173,12 @@ cd LanInput
 mkdir -p build/windows
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-amd64.exe ./cmd/lan-input-service
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
   -o build/windows/lan-input-tray-amd64.exe ./cmd/lan-input-tray
 # ARM64 Windows 可选：
 GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
   -o build/windows/lan-input-service-arm64.exe ./cmd/lan-input-service
-GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
   -o build/windows/lan-input-tray-arm64.exe ./cmd/lan-input-tray
 ```
 
@@ -186,7 +186,7 @@ GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
 
 ```powershell
 go build -trimpath -ldflags "-s -w" -o lan-input-service.exe .\cmd\lan-input-service
-go build -trimpath -ldflags "-s -w" -o lan-input-tray.exe .\cmd\lan-input-tray
+go build -trimpath -ldflags "-s -w -H=windowsgui" -o lan-input-tray.exe .\cmd\lan-input-tray
 ```
 
 请把 `lan-input-service.exe` 与 `lan-input-tray.exe` 放在同一目录：`install` 会配置服务可执行文件旁边的托盘可执行文件。
@@ -243,8 +243,9 @@ cd "C:\Program Files\LanInput"
 - 给 `lan-input-tray.exe` 应用受保护 ACL：`SYSTEM` 与 `Administrators` 完全控制，`BUILTIN\Users` 只读+执行（RX）。这能修复从 Temp 用 `Move-Item` 覆盖后丢失 Program Files 继承 ACL、普通用户运行报拒绝访问的问题。
 - 写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LanInputTray = "<安装目录>\lan-input-tray.exe"`，让安装者登录后自动启动托盘；若当前活动控制台用户与提权账户不同，还会把同一项写入该用户已加载的注册表配置单元（`HKU\<SID>`）。
 - 清除 clean-stop 标记，并在服务未运行时启动服务。
+- 在 `winsta0\Default` 交互桌面立即以登录用户的非提升令牌在当前控制台会话启动 `lan-input-tray.exe`，装完当下托盘图标即出现，无需注销重登或手动运行。令牌取自该控制台用户的非提升进程（优先 `explorer.exe`，跳过 elevated 进程）的 primary token；优先使用 `CreateProcessAsUser`（LocalSystem 可用），当管理员从另一会话提权安装而无法直接调用 `CreateProcessAsUser` 时（管理员令牌缺少 `SeAssignPrimaryTokenPrivilege`，且 `CreateProcessWithTokenW` 总是在调用者所在会话创建进程），回退为一次性「Interactive + RunLevel Limited」计划任务启动后删除。若该会话已有托盘在运行则输出 `tray companion already running (pid ...)` 并跳过；无人登录（登录界面）时不报错并跳过，由 Run 项在下次登录启动。
 
-如果 `lan-input-tray.exe` 不在 `lan-input-service.exe` 旁边，可传 `-tray <path>`；`install` 会先把它复制到安装目录再应用 ACL。重复执行 `install` 是安全的：会修复 DACL 与自启项并更新服务登记，但不会重启正在运行的服务（加载新二进制请执行 `stop` 再 `start`）。
+如果 `lan-input-tray.exe` 不在 `lan-input-service.exe` 旁边，可传 `-tray <path>`；`install` 会先把它复制到安装目录再应用 ACL（覆盖正在运行的托盘前请先退出托盘）。重复执行 `install` 是安全的：会修复 DACL 与自启项并更新服务登记，但不会重启正在运行的服务（加载新二进制请执行 `stop` 再 `start`）。
 
 服务会启动 TLS 监听，注册 mDNS `_laninput._tcp.local.`，并每 2 秒检查活动控制台会话，通过复制该会话 `winlogon.exe` 的 SYSTEM 令牌启动助手进程（优先桌面 `winsta0\Winlogon`，失败回退 `winsta0\Default`）。
 
